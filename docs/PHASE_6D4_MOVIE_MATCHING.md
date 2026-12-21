@@ -16,6 +16,8 @@ Provide a safe bridge between third-party movie metadata and CineCompare's provi
 - TMDB metadata remains separate from canonical movie data until a human explicitly approves a mapping.
 - This phase does not import TMDB records into canonical movies, change movie pages, or create cinema showtimes.
 
+This change is stacked on Phase 6D.3 so the same CI workflow verifies the complete provider foundation before it can be merged.
+
 ## Run checks
 ```bash
 node tests/tmdb-movie-matching-check.mjs
