@@ -9,6 +9,7 @@
     "preview": "vite preview",
     "test": "node tests/run-checks.mjs",
     "test:db": "node tests/db-schema-check.mjs",
+    "test:sync": "node tests/sync-runner-check.mjs",
     "db:migrate": "node server/db/migrate.mjs",
     "db:seed:demo": "node server/db/seedDemo.mjs"
   },

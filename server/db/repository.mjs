@@ -56,7 +56,10 @@ function formatIsoDate(dateKey, todayKey = getTodayIstDateKey()) {
   return { key: iso, dayLabel, dateNum, monthLabel, label: `${dayLabel}, ${dateNum} ${monthLabel}` };
 }
 
-function buildSourceMeta({ isDemo, providerName, fetchedAt }, staleAfterMinutes) {
+function buildSourceMeta(
+  { isDemo, providerName, fetchedAt, attributionText, attributionUrl, pricingCompleteness },
+  staleAfterMinutes
+) {
   const isoFetchedAt = fetchedAt ? new Date(fetchedAt).toISOString() : new Date().toISOString();
   const ageMs = fetchedAt ? Date.now() - new Date(fetchedAt).getTime() : Infinity;
   const isStale = !Number.isFinite(ageMs) || ageMs > staleAfterMinutes * 60 * 1000;
@@ -65,6 +68,9 @@ function buildSourceMeta({ isDemo, providerName, fetchedAt }, staleAfterMinutes)
     providerName: providerName || (isDemo ? 'CineCompare Illustrative Demo Dataset' : 'Configured Provider'),
     fetchedAt: isoFetchedAt,
     isStale,
+    ...(attributionText ? { attributionText } : {}),
+    ...(attributionUrl ? { attributionUrl } : {}),
+    ...(pricingCompleteness ? { pricingCompleteness } : {}),
   };
 }
 
@@ -164,17 +170,39 @@ function mapCinemaRow(row, originCoords, originLabel, localityFilter, startingTo
 }
 
 function mapShowtimeSlot(row) {
+  const completeness = row.pricing_completeness ?? 'full';
+  const basePriceInr = fromPaise(row.base_price_paise);
+  const convenienceFeeInr = fromPaise(row.convenience_fee_paise);
+  const taxesInr = fromPaise(row.tax_paise);
+  const finalPayableInr = fromPaise(row.final_payable_paise);
+
   return {
     id: row.slot_key,
     time: row.display_time,
     period: row.period,
     format: row.format,
+    rawFormat: row.raw_format ?? null,
     screenLabel: row.screen_label ?? undefined,
     seatTier: row.seat_tier,
-    basePriceInr: fromPaise(row.base_price_paise),
-    convenienceFeeInr: fromPaise(row.convenience_fee_paise),
-    taxesInr: fromPaise(row.tax_paise),
-    finalPayableInr: fromPaise(row.final_payable_paise),
+    // Keep numeric fields ONLY when actually present; missing fees/taxes stay null
+    // inside pricingDetails and are NEVER misrepresented as ₹0.
+    basePriceInr,
+    convenienceFeeInr,
+    taxesInr,
+    finalPayableInr,
+    pricingCompleteness: completeness,
+    pricingDetails: {
+      completeness,
+      currency: row.currency ?? 'INR',
+      basePriceInr,
+      convenienceFeeInr,
+      taxesInr,
+      finalPayableInr,
+      feeSourceNote: row.fee_source_note ?? null,
+    },
+    providerName: row.provider_name,
+    bookingUrl: row.booking_url ?? null,
+    scheduleStatus: row.schedule_status ?? 'scheduled',
     availability: row.availability,
     seatsNote: row.seats_note,
   };
@@ -254,6 +282,8 @@ export function createCinemaDbRepository(pool, options = {}) {
        JOIN cities c ON c.id = s.city_id AND c.data_source = s.data_source
        WHERE s.data_source = $1
          AND s.is_active = TRUE
+         AND s.schedule_status = 'scheduled'
+         AND s.pricing_completeness = 'full'
          AND s.show_date = $3::date
        GROUP BY m.movie_key`,
       [dataSource, cityKey, targetDate]
@@ -478,18 +508,21 @@ export function createCinemaDbRepository(pool, options = {}) {
       const res = await pool.query(
         `SELECT s.*, m.movie_key, cin.cinema_key, cin.name AS cinema_name,
                 cin.area AS cinema_area, cin.lat AS cinema_lat, cin.lng AS cinema_lng,
-                c.city_key
+                c.city_key,
+                pr.attribution_text, pr.attribution_url
          FROM showtimes s
          JOIN movies m ON m.id = s.movie_id AND m.data_source = s.data_source
          JOIN cinemas cin ON cin.id = s.cinema_id AND cin.city_id = s.city_id AND cin.data_source = s.data_source
          JOIN cities c ON c.id = s.city_id AND c.data_source = s.data_source
+         LEFT JOIN provider_registry pr ON pr.provider_name = s.provider_name AND pr.data_source = s.data_source
          WHERE m.movie_key = $1
            AND c.city_key = $2
            AND s.show_date = $3::date
            AND s.data_source = $4
            AND s.is_active = TRUE
+           AND s.schedule_status = 'scheduled'
            ${langClause}
-         ORDER BY cin.cinema_key, s.language, s.starts_at ASC`,
+         ORDER BY cin.cinema_key, s.provider_name, s.language, s.starts_at ASC`,
         params
       );
 
@@ -498,7 +531,11 @@ export function createCinemaDbRepository(pool, options = {}) {
       const grouped = new Map();
 
       for (const row of res.rows) {
-        const offerId = `${row.movie_key}-${row.cinema_key}-${dateKey}-${row.language}`;
+        // Keep offers separated per provider so users can compare channels honestly
+        const offerId =
+          dataSource === 'demo'
+            ? `${row.movie_key}-${row.cinema_key}-${dateKey}-${row.language}`
+            : `${row.provider_name}-${row.movie_key}-${row.cinema_key}-${dateKey}-${row.language}`;
         if (!grouped.has(offerId)) {
           const distanceKm = haversineKm(resolved.coords, {
             lat: Number(row.cinema_lat),
@@ -519,10 +556,19 @@ export function createCinemaDbRepository(pool, options = {}) {
               ? String(row.cinema_area).toLowerCase() === locality.toLowerCase()
               : false,
             showtimes: [],
-            lowestFinalInr: Infinity,
+            lowestFinalInr: null,
+            providerName: row.provider_name,
+            pricingCompleteness: row.pricing_completeness ?? 'full',
             isDemo: Boolean(row.is_demo),
             sourceMeta: buildSourceMeta(
-              { isDemo: row.is_demo, providerName: row.provider_name, fetchedAt: row.fetched_at },
+              {
+                isDemo: row.is_demo,
+                providerName: row.provider_name,
+                fetchedAt: row.fetched_at,
+                attributionText: row.attribution_text,
+                attributionUrl: row.attribution_url,
+                pricingCompleteness: row.pricing_completeness ?? 'full',
+              },
               staleAfterMinutes
             ),
           });
@@ -530,7 +576,10 @@ export function createCinemaDbRepository(pool, options = {}) {
         const slot = mapShowtimeSlot(row);
         const offer = grouped.get(offerId);
         offer.showtimes.push(slot);
-        if (slot.finalPayableInr < offer.lowestFinalInr) {
+        if (
+          slot.finalPayableInr !== null &&
+          (offer.lowestFinalInr === null || slot.finalPayableInr < offer.lowestFinalInr)
+        ) {
           offer.lowestFinalInr = slot.finalPayableInr;
         }
       }
@@ -562,16 +611,19 @@ export function createCinemaDbRepository(pool, options = {}) {
                   cin.formats AS cinema_formats, cin.amenities, cin.rating AS cinema_rating,
                   cin.base_fee_note, cin.avg_convenience_fee_paise, cin.screen_count,
                   cin.last_synced_at AS cinema_synced_at,
-                  c.city_key, c.name AS city_name
+                  c.city_key, c.name AS city_name,
+                  pr.attribution_text, pr.attribution_url
            FROM showtimes s
            JOIN movies m ON m.id = s.movie_id AND m.data_source = s.data_source
            JOIN cinemas cin ON cin.id = s.cinema_id AND cin.city_id = s.city_id AND cin.data_source = s.data_source
            JOIN cities c ON c.id = s.city_id AND c.data_source = s.data_source
+           LEFT JOIN provider_registry pr ON pr.provider_name = s.provider_name AND pr.data_source = s.data_source
            WHERE c.city_key = $1
              AND s.show_date = $2::date
              AND s.data_source = $3
              AND s.is_active = TRUE
-           ORDER BY cin.cinema_key, s.starts_at ASC`,
+             AND s.schedule_status = 'scheduled'
+           ORDER BY cin.cinema_key, s.starts_at ASC, s.provider_name ASC`,
           [cityId, dateKey, dataSource]
         ),
       ]);
@@ -610,7 +662,10 @@ export function createCinemaDbRepository(pool, options = {}) {
           staleAfterMinutes
         );
         result[row.cinema_key].push({
-          key: `${row.movie_key}-${row.cinema_key}-${dateKey}-${row.language}:${slot.id}`,
+          key:
+            dataSource === 'demo'
+              ? `${row.movie_key}-${row.cinema_key}-${dateKey}-${row.language}:${slot.id}`
+              : `${row.provider_name}-${row.movie_key}-${row.cinema_key}-${dateKey}-${row.language}:${slot.id}`,
           movie,
           cinema,
           cityId: row.city_key,
@@ -620,7 +675,14 @@ export function createCinemaDbRepository(pool, options = {}) {
           language: row.language,
           slot,
           sourceMeta: buildSourceMeta(
-            { isDemo: row.is_demo, providerName: row.provider_name, fetchedAt: row.fetched_at },
+            {
+              isDemo: row.is_demo,
+              providerName: row.provider_name,
+              fetchedAt: row.fetched_at,
+              attributionText: row.attribution_text,
+              attributionUrl: row.attribution_url,
+              pricingCompleteness: row.pricing_completeness ?? 'full',
+            },
             staleAfterMinutes
           ),
         });
@@ -654,7 +716,13 @@ export function createCinemaDbRepository(pool, options = {}) {
          JOIN movies m ON m.id = s.movie_id AND m.data_source = s.data_source
          JOIN cinemas cin ON cin.id = s.cinema_id AND cin.city_id = s.city_id AND cin.data_source = s.data_source
          JOIN cities c ON c.id = s.city_id AND c.data_source = s.data_source
-         WHERE c.city_key = $1 AND s.show_date = $2::date AND s.data_source = $3 AND s.is_active = TRUE
+         WHERE c.city_key = $1
+           AND s.show_date = $2::date
+           AND s.data_source = $3
+           AND s.is_active = TRUE
+           AND s.schedule_status = 'scheduled'
+           AND s.pricing_completeness = 'full'
+           AND s.final_payable_paise IS NOT NULL
          ORDER BY s.final_payable_paise ASC
          LIMIT 3`,
         [cityId, todayKey, dataSource]
@@ -688,6 +756,29 @@ export function createCinemaDbRepository(pool, options = {}) {
           ),
         };
       });
+    },
+
+    async getFreshnessSummary() {
+      const res = await pool.query(
+        `SELECT provider_name, display_name, is_enabled, last_attempt_at,
+                last_success_at, consecutive_failures, backoff_until, ttl_minutes
+         FROM provider_registry
+         WHERE data_source = $1
+         ORDER BY provider_name ASC`,
+        [dataSource]
+      );
+      return res.rows.map((row) => ({
+        providerName: row.provider_name,
+        displayName: row.display_name,
+        isEnabled: Boolean(row.is_enabled),
+        lastAttemptAt: row.last_attempt_at ? new Date(row.last_attempt_at).toISOString() : null,
+        lastSuccessAt: row.last_success_at ? new Date(row.last_success_at).toISOString() : null,
+        consecutiveFailures: Number(row.consecutive_failures ?? 0),
+        backoffUntil: row.backoff_until ? new Date(row.backoff_until).toISOString() : null,
+        isStale:
+          !row.last_success_at ||
+          Date.now() - new Date(row.last_success_at).getTime() > Number(row.ttl_minutes ?? 60) * 60 * 1000,
+      }));
     },
 
     async search(query, cityId, options = {}) {

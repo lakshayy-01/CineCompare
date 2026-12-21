@@ -34,9 +34,13 @@ function callProxy(proxy, method, urlPath) {
 
 async function runStaticChecks(results, errors) {
   const migrations = loadMigrations();
-  assert(migrations.length >= 2, `Expected >=2 SQL migrations, found ${migrations.length}`, errors);
+  assert(migrations.length >= 3, `Expected >=3 SQL migrations (001, 002, 003), found ${migrations.length}`, errors);
   const schemaSql = fs.readFileSync(
     path.join(projectRoot, 'server/db/migrations/001_initial_schema.sql'),
+    'utf8'
+  );
+  const mig003Sql = fs.readFileSync(
+    path.join(projectRoot, 'server/db/migrations/003_provider_readiness.sql'),
     'utf8'
   );
 
@@ -89,6 +93,27 @@ async function runStaticChecks(results, errors) {
     errors
   );
   results.push({ label: 'DB Static Schema', detail: '8 tables, UUID PKs, composite FKs, paise invariant, no forbidden tables' });
+
+  // Verify Migration 003 multi-provider, honest pricing completeness, registry & schedule_status
+  assert(
+    mig003Sql.includes('CREATE TABLE IF NOT EXISTS provider_registry') &&
+      mig003Sql.includes('showtimes_pricing_completeness_chk') &&
+      mig003Sql.includes("pricing_completeness = 'base_only'") &&
+      mig003Sql.includes('convenience_fee_paise IS NULL') &&
+      mig003Sql.includes("data_source <> 'demo' OR pricing_completeness = 'full'") &&
+      mig003Sql.includes('UNIQUE (slot_key, provider_name, data_source)') &&
+      mig003Sql.includes('UNIQUE (cinema_id, movie_id, show_date, starts_at, language, format, seat_tier, provider_name, data_source)') &&
+      mig003Sql.includes("schedule_status IN ('scheduled', 'cancelled', 'expired', 'removed_from_feed')") &&
+      mig003Sql.includes("booking_url ~ '^https://'"),
+    'Migration 003 missing required multi-provider, pricing completeness, registry, or HTTPS constraints',
+    errors
+  );
+  assert(
+    !forbidden.test(mig003Sql),
+    'Forbidden auth/payment/booking table detected in Migration 003',
+    errors
+  );
+  results.push({ label: 'DB Migration 003 Static', detail: 'provider_registry, multi-provider keys, nullable base_only/none CHECK, HTTPS booking_url, demo full-pricing invariant' });
 
   // Verify client guards & SSL policy (no DB creds required)
   assert(resolveDbDataScope('demo') === 'demo' && resolveDbDataScope('provider') === 'provider', 'Scope parser failed', errors);
@@ -352,14 +377,89 @@ async function runLivePostgresTests(results, errors) {
     `);
     assert(orphans.rows[0].cnt === 0, `Found ${orphans.rows[0].cnt} orphan provider_external_ids`, errors);
 
+    // Confirm Migration 003: multi-provider coexistence for the SAME screening & honest base_only/none pricing
+    await pool.query(
+      `INSERT INTO showtimes (
+         slot_key, movie_id, cinema_id, city_id, show_date, starts_at, display_time,
+         period, language, format, raw_format, seat_tier,
+         pricing_completeness, base_price_paise, convenience_fee_paise, tax_paise, final_payable_paise,
+         booking_url, availability, schedule_status, data_source, is_demo, provider_name
+       ) VALUES (
+         'same-screening-slot', $1, $2, $3, '2026-12-21', '2026-12-21T14:00:00Z', '07:30 PM',
+         'Evening', 'Tamil', '2D', '2D', 'Classic',
+         'full', 20000, 2000, 360, 22360,
+         'https://partner-a.example/book', 'available', 'scheduled', 'provider', FALSE, 'test-provider-a'
+       )`,
+      [pMovieId, pCinemaId, pCityId]
+    );
+    await pool.query(
+      `INSERT INTO showtimes (
+         slot_key, movie_id, cinema_id, city_id, show_date, starts_at, display_time,
+         period, language, format, raw_format, seat_tier,
+         pricing_completeness, base_price_paise, convenience_fee_paise, tax_paise, final_payable_paise,
+         fee_source_note, availability, schedule_status, data_source, is_demo, provider_name
+       ) VALUES (
+         'same-screening-slot', $1, $2, $3, '2026-12-21', '2026-12-21T14:00:00Z', '07:30 PM',
+         'Evening', 'Tamil', '2D', '3D Laser', 'Classic',
+         'base_only', 21000, NULL, NULL, NULL,
+         'Fees verified at partner', 'available', 'scheduled', 'provider', FALSE, 'test-provider-b'
+       )`,
+      [pMovieId, pCinemaId, pCityId]
+    );
+
+    // Reject base_only that tries to fake convenience_fee_paise = 0
+    let rejectedFakeZeroFee = false;
+    try {
+      await pool.query(
+        `INSERT INTO showtimes (
+           slot_key, movie_id, cinema_id, city_id, show_date, starts_at, display_time,
+           period, language, format, seat_tier,
+           pricing_completeness, base_price_paise, convenience_fee_paise, tax_paise, final_payable_paise,
+           availability, data_source, is_demo, provider_name
+         ) VALUES (
+           'bad-zero-fee', $1, $2, $3, '2026-12-21', '2026-12-21T14:00:00Z', '07:30 PM',
+           'Evening', 'Tamil', '2D', 'Classic',
+           'base_only', 21000, 0, NULL, NULL,
+           'available', 'provider', FALSE, 'test-provider-c'
+         )`,
+        [pMovieId, pCinemaId, pCityId]
+      );
+    } catch {
+      rejectedFakeZeroFee = true;
+    }
+    assert(rejectedFakeZeroFee, 'CHECK constraint failed to reject fake 0 fee on base_only showtime', errors);
+
+    // Reject demo row with pricing_completeness = 'none'
+    let rejectedDemoIncomplete = false;
+    try {
+      const dMovie = await pool.query(`SELECT id FROM movies WHERE data_source='demo' LIMIT 1`);
+      await pool.query(
+        `INSERT INTO showtimes (
+           slot_key, movie_id, cinema_id, city_id, show_date, starts_at, display_time,
+           period, language, format, seat_tier,
+           pricing_completeness, base_price_paise, convenience_fee_paise, tax_paise, final_payable_paise,
+           availability, data_source, is_demo, provider_name
+         ) VALUES (
+           'bad-demo-none', $1, $2, $3, '2026-12-21', '2026-12-21T14:00:00Z', '07:30 PM',
+           'Evening', 'Tamil', '2D', 'Classic',
+           'none', NULL, NULL, NULL, NULL,
+           'available', 'demo', TRUE, 'CineCompare Illustrative Demo Dataset'
+         )`,
+        [dMovie.rows[0].id, demoCinema.rows[0].id, demoCinema.rows[0].city_id]
+      );
+    } catch {
+      rejectedDemoIncomplete = true;
+    }
+    assert(rejectedDemoIncomplete, 'Demo rows must enforce pricing_completeness=full', errors);
+
     // Clean up test provider rows
-    await pool.query(`DELETE FROM showtimes WHERE data_source = 'provider' AND provider_name = 'test-provider'`);
+    await pool.query(`DELETE FROM showtimes WHERE data_source = 'provider' AND provider_name IN ('test-provider', 'test-provider-a', 'test-provider-b', 'test-provider-c')`);
     await pool.query(`DELETE FROM cinemas WHERE data_source = 'provider' AND provider_name = 'test-provider'`);
     await pool.query(`DELETE FROM movies WHERE data_source = 'provider' AND provider_name = 'test-provider'`);
     await pool.query(`DELETE FROM localities WHERE data_source = 'provider'`);
     await pool.query(`DELETE FROM cities WHERE data_source = 'provider' AND provider_name = 'test-provider'`);
 
-    results.push({ label: 'PG Constraints & Coexistence', detail: 'Coexistence, composite FKs, paise CHECK, SET NULL, isolation & orphan check passed' });
+    results.push({ label: 'PG Constraints & Coexistence', detail: 'Coexistence, multi-provider same screening, base_only NULL guard, demo full pricing, composite FKs, SET NULL, isolation & orphan check passed' });
   } finally {
     await pool.end();
   }

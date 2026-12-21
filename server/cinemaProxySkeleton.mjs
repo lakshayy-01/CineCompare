@@ -118,6 +118,14 @@ export function createProxyServer(options = {}) {
 
       if (pathname === '/api/health') {
         const dbConfigured = Boolean(repository);
+        let freshness = null;
+        if (repository && typeof repository.getFreshnessSummary === 'function') {
+          try {
+            freshness = await repository.getFreshnessSummary();
+          } catch {
+            freshness = null;
+          }
+        }
         sendJson(res, 200, {
           status: dbInitError ? 'degraded' : 'ok',
           service: 'cinecompare-proxy-skeleton',
@@ -131,6 +139,7 @@ export function createProxyServer(options = {}) {
           dataScope: dbScope,
           databaseTarget: pool ? describeDbTarget() : null,
           databaseError: dbInitError,
+          freshness,
           timestamp: new Date().toISOString(),
         });
         return;

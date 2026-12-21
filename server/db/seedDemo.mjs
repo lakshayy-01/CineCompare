@@ -139,6 +139,22 @@ export async function seedDemoDatabase(pool, options = {}) {
   try {
     await client.query('BEGIN');
 
+    await client.query(
+      `INSERT INTO provider_registry (
+         provider_name, data_source, is_demo, display_name, capabilities,
+         ttl_minutes, is_enabled, last_attempt_at
+       )
+       VALUES (
+         $1, $2, TRUE, 'CineCompare Demo Dataset',
+         '{"hasMetadata":true,"hasShowtimes":true,"hasBasePrice":true,"hasConvenienceFee":true,"hasTaxes":true,"hasDeepLink":false}'::jsonb,
+         1440, TRUE, NOW()
+       )
+       ON CONFLICT (provider_name) DO UPDATE SET
+         last_attempt_at = NOW(),
+         is_enabled = TRUE`,
+      [DEMO_PROVIDER_NAME, DEMO_SOURCE]
+    );
+
     const runRes = await client.query(
       `INSERT INTO sync_runs (provider_name, data_source, is_demo, sync_scope, status)
        VALUES ($1, $2, TRUE, $3, 'running')
@@ -424,34 +440,41 @@ export async function seedDemoDatabase(pool, options = {}) {
       await client.query(
         `INSERT INTO showtimes (
            slot_key, movie_id, cinema_id, city_id, show_date, starts_at, display_time,
-           period, language, format, screen_label, seat_tier,
-           base_price_paise, convenience_fee_paise, tax_paise, final_payable_paise,
-           availability, seats_note, is_active,
-           data_source, is_demo, provider_name, sync_run_id, fetched_at
+           period, language, format, raw_format, screen_label, seat_tier,
+           pricing_completeness, currency, base_price_paise, convenience_fee_paise,
+           tax_paise, final_payable_paise, availability, seats_note,
+           schedule_status, is_active,
+           data_source, is_demo, provider_name, sync_run_id, fetched_at, last_seen_at
          )
          VALUES (
            $1, $2, $3, $4, $5, $6, $7,
-           $8, $9, $10, $11, $12,
-           $13, $14, $15, $16,
-           $17, $18, TRUE,
-           $19, TRUE, $20, $21, NOW()
+           $8, $9, $10, $10, $11, $12,
+           'full', 'INR', $13, $14,
+           $15, $16, $17, $18,
+           'scheduled', TRUE,
+           $19, TRUE, $20, $21, NOW(), NOW()
          )
-         ON CONFLICT (slot_key, data_source) DO UPDATE SET
+         ON CONFLICT (slot_key, provider_name, data_source) DO UPDATE SET
            starts_at = EXCLUDED.starts_at,
            display_time = EXCLUDED.display_time,
            period = EXCLUDED.period,
            format = EXCLUDED.format,
+           raw_format = EXCLUDED.raw_format,
            screen_label = EXCLUDED.screen_label,
            seat_tier = EXCLUDED.seat_tier,
+           pricing_completeness = 'full',
+           currency = 'INR',
            base_price_paise = EXCLUDED.base_price_paise,
            convenience_fee_paise = EXCLUDED.convenience_fee_paise,
            tax_paise = EXCLUDED.tax_paise,
            final_payable_paise = EXCLUDED.final_payable_paise,
            availability = EXCLUDED.availability,
            seats_note = EXCLUDED.seats_note,
+           schedule_status = 'scheduled',
            is_active = TRUE,
            sync_run_id = EXCLUDED.sync_run_id,
-           fetched_at = NOW()`,
+           fetched_at = NOW(),
+           last_seen_at = NOW()`,
         [
           st.slotKey,
           movieUuid,
@@ -487,6 +510,14 @@ export async function seedDemoDatabase(pool, options = {}) {
            records_upserted = $3
        WHERE id = $1`,
       [syncRunId, recordsRead, recordsUpserted]
+    );
+    await client.query(
+      `UPDATE provider_registry
+       SET last_success_at = NOW(),
+           consecutive_failures = 0,
+           backoff_until = NULL
+       WHERE provider_name = $1`,
+      [DEMO_PROVIDER_NAME]
     );
 
     await client.query('COMMIT');

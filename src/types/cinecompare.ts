@@ -9,11 +9,28 @@ export interface LocalityOption {
   coordinates: Coordinates;
 }
 
+export type PricingCompleteness = 'full' | 'base_only' | 'none';
+
+export type ScheduleStatus = 'scheduled' | 'cancelled' | 'expired' | 'removed_from_feed';
+
+export interface HonestPriceDetails {
+  completeness: PricingCompleteness;
+  currency: string;
+  basePriceInr: number | null;
+  convenienceFeeInr: number | null;
+  taxesInr: number | null;
+  finalPayableInr: number | null;
+  feeSourceNote: string | null;
+}
+
 export interface SourceMeta {
   isDemo: boolean;
   providerName: string;
   fetchedAt: string;
   isStale: boolean;
+  attributionText?: string | null;
+  attributionUrl?: string | null;
+  pricingCompleteness?: PricingCompleteness;
 }
 
 export interface City {
@@ -140,6 +157,12 @@ export interface ShowtimeSlot {
   finalPayableInr: number;
   availability: AvailabilityStatus;
   seatsNote: string;
+  providerName?: string;
+  rawFormat?: string | null;
+  bookingUrl?: string | null;
+  pricingCompleteness?: PricingCompleteness;
+  pricingDetails?: HonestPriceDetails;
+  scheduleStatus?: ScheduleStatus;
 }
 
 export type CinemaSortKey = 'distance_asc' | 'name_asc';
@@ -191,6 +214,8 @@ export interface ShowtimeOffer {
   isInSelectedLocality?: boolean;
   showtimes: ShowtimeSlot[];
   lowestFinalInr: number;
+  providerName?: string;
+  pricingCompleteness?: PricingCompleteness;
   isDemo: boolean;
   sourceMeta?: SourceMeta;
 }
