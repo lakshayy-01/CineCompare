@@ -4,7 +4,7 @@ on:
   push:
     branches: [main, master]
   pull_request:
-    branches: [main, master]
+    branches: [main, master, phase-6d3-tmdb-metadata]
 
 permissions:
   contents: read
