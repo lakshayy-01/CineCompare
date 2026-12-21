@@ -12,7 +12,7 @@
     "test:sync": "node tests/sync-runner-check.mjs",
     "db:migrate": "node server/db/migrate.mjs",
     "db:seed:demo": "node server/db/seedDemo.mjs",
-    "test:tmdb": "node tests/tmdb-provider-check.mjs && node tests/tmdb-metadata-sync-check.mjs"
+    "test:tmdb": "node tests/tmdb-provider-check.mjs && node tests/tmdb-metadata-sync-check.mjs && node tests/tmdb-movie-matching-check.mjs"
   },
   "dependencies": {
     "framer-motion": "^12.6.0",
