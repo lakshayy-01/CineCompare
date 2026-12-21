@@ -24,12 +24,11 @@ export function normalizeTmdbMovie(raw) {
         .map((g) => ({ id: Number(g.id), name: g.name.trim() }))
     : [];
 
-  const safePath = (value) =>
-    typeof value === 'string' &&
-    /^\/[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_.-]+)*$/.test(value) &&
-    !value.split('/').some((part) => part === '.' || part === '..')
-      ? value
-      : null;
+  const safePath = (value) => {
+    if (typeof value !== 'string' || !/^\/[A-Za-z0-9_./-]+$/.test(value)) return null;
+    if (value.split('/').some((part) => part === '.' || part === '..')) return null;
+    return value;
+  };
 
   return Object.freeze({
     externalId: String(id),
