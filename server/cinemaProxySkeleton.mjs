@@ -20,14 +20,25 @@ import { createCinemaDbRepository } from './db/repository.mjs';
 const PORT = Number(process.env.CINECOMPARE_PROXY_PORT || 8787);
 const ALLOWED_ORIGIN = process.env.CINECOMPARE_ALLOWED_ORIGIN || 'http://localhost:5173';
 const PROVIDER_NAME = process.env.CINECOMPARE_PROVIDER_NAME || '';
+const MAX_REQUEST_URL_LENGTH = 2048;
 
-function sendJson(res, statusCode, payload) {
+function resolvePositiveInteger(raw, fallback) {
+  const value = Number(raw);
+  return Number.isSafeInteger(value) && value > 0 ? value : fallback;
+}
+
+function sendJson(res, statusCode, payload, extraHeaders = {}) {
   res.writeHead(statusCode, {
     'Content-Type': 'application/json; charset=utf-8',
     'Access-Control-Allow-Origin': ALLOWED_ORIGIN,
     'Access-Control-Allow-Methods': 'GET, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type, Accept',
     'Cache-Control': 'no-store',
+    'Vary': 'Origin',
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'DENY',
+    'Referrer-Policy': 'no-referrer',
+    ...extraHeaders,
   });
   res.end(JSON.stringify(payload, null, 2));
 }
@@ -74,6 +85,43 @@ export function createProxyServer(options = {}) {
   let repository = options.repository ?? null;
   let dbInitError = null;
   let dbScope = null;
+  const rateLimitMax = resolvePositiveInteger(
+    options.rateLimitMax ?? process.env.CINECOMPARE_RATE_LIMIT_MAX,
+    120
+  );
+  const rateLimitWindowMs = resolvePositiveInteger(
+    options.rateLimitWindowMs ?? process.env.CINECOMPARE_RATE_LIMIT_WINDOW_MS,
+    60_000
+  );
+  const rateLimitBuckets = new Map();
+
+  function consumeRateLimit(req, now = Date.now()) {
+    // Use the direct socket peer. Do not trust caller-controlled X-Forwarded-For.
+    const key = req.socket?.remoteAddress || 'unknown';
+    let bucket = rateLimitBuckets.get(key);
+    if (!bucket || now >= bucket.resetAt) {
+      bucket = { count: 0, resetAt: now + rateLimitWindowMs };
+      rateLimitBuckets.set(key, bucket);
+    }
+    bucket.count += 1;
+
+    // Bound memory use if the service receives many distinct peer addresses.
+    if (rateLimitBuckets.size > 10_000) {
+      for (const [address, entry] of rateLimitBuckets) {
+        if (now >= entry.resetAt) rateLimitBuckets.delete(address);
+      }
+      if (rateLimitBuckets.size > 10_000) {
+        const oldestKey = rateLimitBuckets.keys().next().value;
+        if (oldestKey !== undefined && oldestKey !== key) rateLimitBuckets.delete(oldestKey);
+      }
+    }
+
+    return {
+      allowed: bucket.count <= rateLimitMax,
+      remaining: Math.max(0, rateLimitMax - bucket.count),
+      retryAfterSeconds: Math.max(1, Math.ceil((bucket.resetAt - now) / 1000)),
+    };
+  }
 
   if (!repository && options.autoConnectDb !== false && process.env.DATABASE_URL?.trim()) {
     try {
@@ -91,6 +139,32 @@ export function createProxyServer(options = {}) {
     try {
       if (!req.url || !req.method) {
         sendJson(res, 400, { error: 'BAD_REQUEST', message: 'Invalid HTTP request.' });
+        return;
+      }
+
+      if (req.url.length > MAX_REQUEST_URL_LENGTH) {
+        sendJson(res, 414, {
+          error: 'URI_TOO_LONG',
+          message: `Request URL must not exceed ${MAX_REQUEST_URL_LENGTH} characters.`,
+        });
+        return;
+      }
+
+      const rate = consumeRateLimit(req);
+      if (!rate.allowed) {
+        sendJson(
+          res,
+          429,
+          {
+            error: 'RATE_LIMITED',
+            message: 'Too many requests. Please retry after the indicated delay.',
+          },
+          {
+            'Retry-After': String(rate.retryAfterSeconds),
+            'X-RateLimit-Limit': String(rateLimitMax),
+            'X-RateLimit-Remaining': '0',
+          }
+        );
         return;
       }
 
@@ -137,8 +211,8 @@ export function createProxyServer(options = {}) {
           providerConfigured: Boolean(PROVIDER_NAME),
           databaseConfigured: dbConfigured,
           dataScope: dbScope,
-          databaseTarget: pool ? describeDbTarget() : null,
-          databaseError: dbInitError,
+          // Avoid exposing infrastructure hostnames or raw initialization errors publicly.
+          databaseError: dbInitError ? 'Database initialization failed.' : null,
           freshness,
           timestamp: new Date().toISOString(),
         });
