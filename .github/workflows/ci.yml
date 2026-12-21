@@ -4,7 +4,7 @@ on:
   push:
     branches: [main, master]
   pull_request:
-    branches: [main, master, phase-6d3-tmdb-metadata]
+    branches: [main, master, phase-6d3-tmdb-metadata, phase-6d4-manual-movie-matching]
 
 permissions:
   contents: read
