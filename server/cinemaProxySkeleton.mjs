@@ -1,0 +1,350 @@
+import http from 'node:http';
+import { URL } from 'node:url';
+import { createDbPool, describeDbTarget, resolveDbDataScope } from './db/client.mjs';
+import { createCinemaDbRepository } from './db/repository.mjs';
+
+/**
+ * CineCompare Backend Proxy Skeleton (Node.js HTTP server).
+ *
+ * Purpose:
+ * - Establishes the exact REST contract matching `src/services/httpAdapter.ts`
+ *   and `src/services/cinemaAdapter.ts`.
+ * - Keeps future authorized cinema API keys and DATABASE_URL strictly server-side.
+ * - Default (no DATABASE_URL): returns HTTP 501 (PROVIDER_NOT_CONFIGURED) for all
+ *   11 data endpoints — never invents live cinema data.
+ * - Optional DB mode (when DATABASE_URL is explicitly configured): serves reads
+ *   exclusively from PostgreSQL scoped to CINECOMPARE_DB_DATA_SCOPE ('demo'|'provider').
+ *   Never falls back between demo and provider datasets.
+ */
+
+const PORT = Number(process.env.CINECOMPARE_PROXY_PORT || 8787);
+const ALLOWED_ORIGIN = process.env.CINECOMPARE_ALLOWED_ORIGIN || 'http://localhost:5173';
+const PROVIDER_NAME = process.env.CINECOMPARE_PROVIDER_NAME || '';
+
+function sendJson(res, statusCode, payload) {
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Access-Control-Allow-Origin': ALLOWED_ORIGIN,
+    'Access-Control-Allow-Methods': 'GET, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, Accept',
+    'Cache-Control': 'no-store',
+  });
+  res.end(JSON.stringify(payload, null, 2));
+}
+
+function unconfiguredPayload(endpoint, query) {
+  return {
+    error: 'PROVIDER_NOT_CONFIGURED',
+    endpoint,
+    query: Object.fromEntries(query.entries()),
+    message:
+      'No authorized cinema API provider or DATABASE_URL is configured on this proxy skeleton yet. Connect a licensed partner adapter or explicitly configure DATABASE_URL server-side before switching VITE_DATA_ADAPTER_MODE=http-proxy.',
+    timestamp: new Date().toISOString(),
+  };
+}
+
+function parseCoords(query) {
+  const latRaw = query.get('lat');
+  const lngRaw = query.get('lng');
+  if (latRaw === null || lngRaw === null || latRaw === '' || lngRaw === '') return undefined;
+  const lat = Number(latRaw);
+  const lng = Number(lngRaw);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return undefined;
+  if (lat < -90 || lat > 90 || lng < -180 || lng > 180) return undefined;
+  return { lat, lng };
+}
+
+function parseOrigin(query) {
+  const coordinates = parseCoords(query);
+  const originLabel = query.get('originLabel') || undefined;
+  if (!coordinates && !originLabel) return undefined;
+  return { coordinates, originLabel };
+}
+
+function isValidIsoDate(val) {
+  return typeof val === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(val);
+}
+
+/**
+ * Creates the HTTP server. Pass `{ repository }` for testing or optional DB mode;
+ * otherwise automatically enables DB mode ONLY when `DATABASE_URL` is non-empty.
+ */
+export function createProxyServer(options = {}) {
+  let pool = null;
+  let repository = options.repository ?? null;
+  let dbInitError = null;
+  let dbScope = null;
+
+  if (!repository && options.autoConnectDb !== false && process.env.DATABASE_URL?.trim()) {
+    try {
+      dbScope = resolveDbDataScope(options.dataSource);
+      pool = createDbPool();
+      repository = createCinemaDbRepository(pool, { dataSource: dbScope });
+    } catch (err) {
+      dbInitError = err instanceof Error ? err.message : 'Database initialization error.';
+    }
+  } else if (repository) {
+    dbScope = repository.dataSource ?? resolveDbDataScope(options.dataSource);
+  }
+
+  const server = http.createServer(async (req, res) => {
+    try {
+      if (!req.url || !req.method) {
+        sendJson(res, 400, { error: 'BAD_REQUEST', message: 'Invalid HTTP request.' });
+        return;
+      }
+
+      if (req.method === 'OPTIONS') {
+        res.writeHead(204, {
+          'Access-Control-Allow-Origin': ALLOWED_ORIGIN,
+          'Access-Control-Allow-Methods': 'GET, OPTIONS',
+          'Access-Control-Allow-Headers': 'Content-Type, Accept',
+        });
+        res.end();
+        return;
+      }
+
+      if (req.method !== 'GET') {
+        sendJson(res, 405, {
+          error: 'METHOD_NOT_ALLOWED',
+          message: 'Read-only proxy skeleton supports GET requests only.',
+        });
+        return;
+      }
+
+      const url = new URL(req.url, `http://127.0.0.1:${PORT}`);
+      const pathname = url.pathname;
+      const q = url.searchParams;
+
+      if (pathname === '/api/health') {
+        const dbConfigured = Boolean(repository);
+        sendJson(res, 200, {
+          status: dbInitError ? 'degraded' : 'ok',
+          service: 'cinecompare-proxy-skeleton',
+          mode: dbConfigured
+            ? `postgres-${dbScope}`
+            : PROVIDER_NAME
+              ? 'configured'
+              : 'unconfigured-proxy-skeleton',
+          providerConfigured: Boolean(PROVIDER_NAME),
+          databaseConfigured: dbConfigured,
+          dataScope: dbScope,
+          databaseTarget: pool ? describeDbTarget() : null,
+          databaseError: dbInitError,
+          timestamp: new Date().toISOString(),
+        });
+        return;
+      }
+
+      const supportedRoutes = [
+        /^\/api\/cities$/,
+        /^\/api\/dates$/,
+        /^\/api\/movies$/,
+        /^\/api\/movies\/[^/]+$/,
+        /^\/api\/cinemas$/,
+        /^\/api\/cinemas\/[^/]+$/,
+        /^\/api\/cinemas\/[^/]+\/showtimes$/,
+        /^\/api\/showtimes$/,
+        /^\/api\/city-showtimes$/,
+        /^\/api\/deals$/,
+        /^\/api\/search$/,
+      ];
+
+      if (!supportedRoutes.some((pattern) => pattern.test(pathname))) {
+        sendJson(res, 404, {
+          error: 'NOT_FOUND',
+          path: pathname,
+          message: 'Unknown CineCompare proxy endpoint.',
+        });
+        return;
+      }
+
+      // Default unconfigured mode: return honest 501 (never fabricate live data or fallback to demo)
+      if (!repository) {
+        sendJson(res, 501, unconfiguredPayload(pathname, q));
+        return;
+      }
+
+      // Optional DB-backed mode (strictly scoped by CINECOMPARE_DB_DATA_SCOPE)
+      if (pathname === '/api/cities') {
+        sendJson(res, 200, await repository.getCities());
+        return;
+      }
+      if (pathname === '/api/dates') {
+        sendJson(res, 200, await repository.getDates());
+        return;
+      }
+      if (pathname === '/api/movies') {
+        const cityId = q.get('cityId') || undefined;
+        const dateKey = q.get('dateKey') || undefined;
+        if (dateKey && !isValidIsoDate(dateKey)) {
+          sendJson(res, 400, { error: 'INVALID_DATE_KEY', message: 'Expected YYYY-MM-DD dateKey.' });
+          return;
+        }
+        sendJson(res, 200, await repository.getMovies({ cityId, dateKey }));
+        return;
+      }
+      const movieMatch = pathname.match(/^\/api\/movies\/([^/]+)$/);
+      if (movieMatch) {
+        const slug = decodeURIComponent(movieMatch[1]);
+        const cityId = q.get('cityId') || undefined;
+        const dateKey = q.get('dateKey') || undefined;
+        const movie = await repository.getMovieBySlug(slug, { cityId, dateKey });
+        if (!movie) {
+          sendJson(res, 404, { error: 'MOVIE_NOT_FOUND', slug });
+          return;
+        }
+        sendJson(res, 200, movie);
+        return;
+      }
+      if (pathname === '/api/cinemas') {
+        const cityId = q.get('cityId') || '';
+        if (!cityId) {
+          sendJson(res, 400, { error: 'MISSING_CITY_ID', message: 'cityId query parameter is required.' });
+          return;
+        }
+        sendJson(
+          res,
+          200,
+          await repository.getCinemasByCity({
+            cityId,
+            locality: q.get('locality') || undefined,
+            coordinates: parseCoords(q),
+            originLabel: q.get('originLabel') || undefined,
+          })
+        );
+        return;
+      }
+      const cinemaShowtimesMatch = pathname.match(/^\/api\/cinemas\/([^/]+)\/showtimes$/);
+      if (cinemaShowtimesMatch) {
+        const cinemaId = decodeURIComponent(cinemaShowtimesMatch[1]);
+        const dateKey = q.get('dateKey') || '';
+        if (!isValidIsoDate(dateKey)) {
+          sendJson(res, 400, { error: 'INVALID_DATE_KEY', message: 'Expected YYYY-MM-DD dateKey.' });
+          return;
+        }
+        sendJson(
+          res,
+          200,
+          await repository.getShowtimesForCinema({ cinemaId, dateKey, origin: parseOrigin(q) })
+        );
+        return;
+      }
+      const cinemaMatch = pathname.match(/^\/api\/cinemas\/([^/]+)$/);
+      if (cinemaMatch) {
+        const cinemaId = decodeURIComponent(cinemaMatch[1]);
+        const cinema = await repository.getCinemaById(cinemaId, parseOrigin(q));
+        if (!cinema) {
+          sendJson(res, 404, { error: 'CINEMA_NOT_FOUND', cinemaId });
+          return;
+        }
+        sendJson(res, 200, cinema);
+        return;
+      }
+      if (pathname === '/api/showtimes') {
+        const movieId = q.get('movieId') || '';
+        const cityId = q.get('cityId') || '';
+        const dateKey = q.get('dateKey') || '';
+        if (!movieId || !cityId || !isValidIsoDate(dateKey)) {
+          sendJson(res, 400, {
+            error: 'INVALID_PARAMS',
+            message: 'movieId, cityId, and YYYY-MM-DD dateKey are required.',
+          });
+          return;
+        }
+        sendJson(
+          res,
+          200,
+          await repository.getShowtimeOffers({
+            movieId,
+            cityId,
+            dateKey,
+            language: q.get('language') || undefined,
+            locality: q.get('locality') || undefined,
+            coordinates: parseCoords(q),
+            originLabel: q.get('originLabel') || undefined,
+          })
+        );
+        return;
+      }
+      if (pathname === '/api/city-showtimes') {
+        const cityId = q.get('cityId') || '';
+        const dateKey = q.get('dateKey') || '';
+        if (!cityId || !isValidIsoDate(dateKey)) {
+          sendJson(res, 400, {
+            error: 'INVALID_PARAMS',
+            message: 'cityId and YYYY-MM-DD dateKey are required.',
+          });
+          return;
+        }
+        sendJson(
+          res,
+          200,
+          await repository.getShowtimesByCity({
+            cityId,
+            dateKey,
+            locality: q.get('locality') || undefined,
+            coordinates: parseCoords(q),
+            originLabel: q.get('originLabel') || undefined,
+          })
+        );
+        return;
+      }
+      if (pathname === '/api/deals') {
+        const cityId = q.get('cityId') || '';
+        if (!cityId) {
+          sendJson(res, 400, { error: 'MISSING_CITY_ID', message: 'cityId query parameter is required.' });
+          return;
+        }
+        sendJson(res, 200, await repository.getDealsByCity(cityId, q.get('locality') || undefined));
+        return;
+      }
+      if (pathname === '/api/search') {
+        const cityId = q.get('cityId') || '';
+        const queryText = q.get('q') || '';
+        if (!cityId) {
+          sendJson(res, 400, { error: 'MISSING_CITY_ID', message: 'cityId query parameter is required.' });
+          return;
+        }
+        sendJson(
+          res,
+          200,
+          await repository.search(queryText, cityId, {
+            locality: q.get('locality') || undefined,
+            coordinates: parseCoords(q),
+            originLabel: q.get('originLabel') || undefined,
+          })
+        );
+        return;
+      }
+    } catch (err) {
+      // Never leak raw SQL, stack traces, or DB credentials to HTTP clients
+      sendJson(res, 500, {
+        error: 'INTERNAL_SERVER_ERROR',
+        message: 'Database request failed.',
+        timestamp: new Date().toISOString(),
+      });
+    }
+  });
+
+  if (pool) {
+    server.on('close', () => {
+      pool.end().catch(() => {});
+    });
+  }
+
+  return server;
+}
+
+// Run directly via `node server/cinemaProxySkeleton.mjs`
+if (import.meta.url === `file://${process.argv[1]}`) {
+  const server = createProxyServer();
+  const dbActive = Boolean(process.env.DATABASE_URL?.trim());
+  server.listen(PORT, '127.0.0.1', () => {
+    console.log(
+      `[CineCompare Proxy Skeleton] Listening on http://127.0.0.1:${PORT} (${
+        dbActive ? `optional PostgreSQL mode, scope=${resolveDbDataScope()}` : 'unconfigured — returns 501'
+      })`
+    );
+  });
+}

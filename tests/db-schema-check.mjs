@@ -1,0 +1,397 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createDbPool, resolveDbDataScope, shouldUseSsl } from '../server/db/client.mjs';
+import { loadMigrations, runMigrations } from '../server/db/migrate.mjs';
+import { assertDemoSeedGuard, seedDemoDatabase } from '../server/db/seedDemo.mjs';
+import { createCinemaDbRepository } from '../server/db/repository.mjs';
+import { createProxyServer } from '../server/cinemaProxySkeleton.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const projectRoot = path.resolve(__dirname, '..');
+
+function assert(cond, message, errors) {
+  if (!cond) errors.push(message);
+}
+
+function callProxy(proxy, method, urlPath) {
+  return new Promise((resolve) => {
+    const req = { method, url: urlPath, headers: {} };
+    let statusCode = 200;
+    let body = '';
+    const res = {
+      writeHead(code) {
+        statusCode = code;
+      },
+      end(chunk) {
+        if (chunk) body += chunk;
+        resolve({ statusCode, body });
+      },
+    };
+    proxy.emit('request', req, res);
+  });
+}
+
+async function runStaticChecks(results, errors) {
+  const migrations = loadMigrations();
+  assert(migrations.length >= 2, `Expected >=2 SQL migrations, found ${migrations.length}`, errors);
+  const schemaSql = fs.readFileSync(
+    path.join(projectRoot, 'server/db/migrations/001_initial_schema.sql'),
+    'utf8'
+  );
+
+  // Verify all 8 required tables exist and no auth/payment/booking tables exist
+  const requiredTables = [
+    'cities',
+    'localities',
+    'movies',
+    'movie_city_availability',
+    'cinemas',
+    'sync_runs',
+    'showtimes',
+    'provider_external_ids',
+  ];
+  for (const tbl of requiredTables) {
+    assert(
+      new RegExp(`CREATE TABLE ${tbl}\\b`).test(schemaSql),
+      `Missing table definition: ${tbl}`,
+      errors
+    );
+  }
+  const forbidden = /\bCREATE TABLE\s+(users|accounts|sessions|bookings|payments|refunds|carts|coupons|tickets)\b/i;
+  assert(!forbidden.test(schemaSql), 'Forbidden auth/payment/booking table detected', errors);
+
+  // Verify UUID PKs + source-scoped uniqueness + composite FKs + paise pricing invariant
+  assert(
+    schemaSql.includes('UNIQUE (city_key, data_source)') &&
+      schemaSql.includes('UNIQUE (slug, data_source)') &&
+      schemaSql.includes('UNIQUE (cinema_key, data_source)') &&
+      schemaSql.includes('UNIQUE (slot_key, data_source)'),
+    'Missing source-scoped natural key UNIQUE constraints',
+    errors
+  );
+  assert(
+    schemaSql.includes('FOREIGN KEY (city_id, data_source)') &&
+      schemaSql.includes('REFERENCES localities(id, city_id, data_source)') &&
+      schemaSql.includes('ON DELETE SET NULL (locality_id)') &&
+      schemaSql.includes('REFERENCES cinemas(id, city_id, data_source)') &&
+      schemaSql.includes('ON DELETE SET NULL (city_id)') &&
+      schemaSql.includes('ON DELETE SET NULL (sync_run_id)'),
+    'Missing composite foreign keys or PostgreSQL 15+ column-list ON DELETE SET NULL',
+    errors
+  );
+  assert(
+    schemaSql.includes('base_price_paise INTEGER NOT NULL') &&
+      schemaSql.includes('convenience_fee_paise INTEGER NOT NULL') &&
+      schemaSql.includes('tax_paise INTEGER NOT NULL') &&
+      schemaSql.includes('final_payable_paise = base_price_paise + convenience_fee_paise + tax_paise'),
+    'Missing integer paise columns or pricing sum CHECK constraint',
+    errors
+  );
+  results.push({ label: 'DB Static Schema', detail: '8 tables, UUID PKs, composite FKs, paise invariant, no forbidden tables' });
+
+  // Verify client guards & SSL policy (no DB creds required)
+  assert(resolveDbDataScope('demo') === 'demo' && resolveDbDataScope('provider') === 'provider', 'Scope parser failed', errors);
+  let badScopeRejected = false;
+  try {
+    resolveDbDataScope('hybrid');
+  } catch {
+    badScopeRejected = true;
+  }
+  assert(badScopeRejected, 'Invalid CINECOMPARE_DB_DATA_SCOPE must throw', errors);
+  assert(shouldUseSsl('postgres://user:pass@127.0.0.1:5432/db') === false, 'Localhost should disable SSL by default', errors);
+  assert(shouldUseSsl('postgres://user:pass@db.example.com:5432/db')?.rejectUnauthorized === true, 'Remote host should enforce SSL', errors);
+
+  // Verify demo seed guard refuses non-demo targets
+  let guardRejectedProvider = false;
+  try {
+    assertDemoSeedGuard({ dataSource: 'provider' });
+  } catch {
+    guardRejectedProvider = true;
+  }
+  assert(guardRejectedProvider, 'Demo seed guard must reject dataSource="provider"', errors);
+  results.push({ label: 'DB Guards & SSL', detail: 'Scope validation, SSL policy, and demo-only seed guard verified' });
+
+  // Verify proxy skeleton stays 501 by default without DATABASE_URL and serves mock repository when injected
+  const unconfiguredProxy = createProxyServer({ autoConnectDb: false });
+  const h1 = await callProxy(unconfiguredProxy, 'GET', '/api/health');
+  const m1 = await callProxy(unconfiguredProxy, 'GET', '/api/movies');
+  const h1Body = JSON.parse(h1.body);
+  assert(h1.statusCode === 200 && h1Body.databaseConfigured === false && m1.statusCode === 501, 'Unconfigured proxy must return 501', errors);
+
+  const mockRepo = {
+    dataSource: 'provider',
+    getCities: async () => [{ id: 'mumbai', name: 'Mumbai' }],
+    getDates: async () => [],
+    getMovies: async () => [],
+    getMovieBySlug: async () => undefined,
+    getCinemasByCity: async () => [],
+    getCinemaById: async () => undefined,
+    getShowtimeOffers: async () => [],
+    getShowtimesByCity: async () => ({}),
+    getShowtimesForCinema: async () => [],
+    getDealsByCity: async () => [],
+    search: async () => ({ movies: [], cinemas: [] }),
+  };
+  const dbProxy = createProxyServer({ repository: mockRepo });
+  const h2 = await callProxy(dbProxy, 'GET', '/api/health');
+  const c2 = await callProxy(dbProxy, 'GET', '/api/cities');
+  const badDate = await callProxy(dbProxy, 'GET', '/api/city-showtimes?cityId=mumbai&dateKey=today');
+  const h2Body = JSON.parse(h2.body);
+  assert(
+    h2.statusCode === 200 &&
+      h2Body.databaseConfigured === true &&
+      h2Body.dataScope === 'provider' &&
+      c2.statusCode === 200 &&
+      JSON.parse(c2.body)[0]?.id === 'mumbai' &&
+      badDate.statusCode === 400,
+    'Optional DB proxy routing or invalid dateKey guard failed',
+    errors
+  );
+  results.push({ label: 'Proxy DB Mode Routing', detail: 'Default 501 preserved; injected repo serves routes; rejects legacy dateKey=today (400)' });
+
+  // Verify no VITE_* variable references DATABASE_URL across src/
+  const srcDir = path.join(projectRoot, 'src');
+  const walk = (d) =>
+    fs.readdirSync(d, { withFileTypes: true }).flatMap((e) => {
+      const full = path.join(d, e.name);
+      return e.isDirectory() ? walk(full) : /\.(ts|tsx)$/.test(e.name) ? [full] : [];
+    });
+  for (const file of walk(srcDir)) {
+    const content = fs.readFileSync(file, 'utf8');
+    assert(!content.includes('DATABASE_URL'), `DATABASE_URL leaked into frontend file ${file}`, errors);
+  }
+  results.push({ label: 'Frontend Secret Hygiene', detail: 'Zero DATABASE_URL references in src/' });
+}
+
+async function runLivePostgresTests(results, errors) {
+  const pool = createDbPool();
+  try {
+    await runMigrations(pool);
+    const seed1 = await seedDemoDatabase(pool, { resetDemo: false, daysAhead: 6 });
+    const seed2 = await seedDemoDatabase(pool, { resetDemo: false, daysAhead: 6 });
+    assert(
+      seed1.cities === seed2.cities && seed1.movies === seed2.movies && seed1.showtimes === seed2.showtimes,
+      'Repeat demo seed counts differed',
+      errors
+    );
+    const counts = await pool.query(`
+      SELECT
+        (SELECT COUNT(*)::int FROM cities WHERE data_source='demo') AS cities,
+        (SELECT COUNT(*)::int FROM movies WHERE data_source='demo') AS movies,
+        (SELECT COUNT(*)::int FROM cinemas WHERE data_source='demo') AS cinemas,
+        (SELECT COUNT(*)::int FROM showtimes WHERE data_source='demo') AS showtimes
+    `);
+    assert(counts.rows[0].cities === 10 && counts.rows[0].movies === 12, 'Unexpected seeded counts after repeat run', errors);
+    results.push({ label: 'PG Migrations & Idempotent Seed', detail: `${counts.rows[0].cities} cities, ${counts.rows[0].movies} movies, ${counts.rows[0].cinemas} cinemas, ${counts.rows[0].showtimes} showtimes` });
+
+    // Demo + provider coexistence with identical natural keys & slugs
+    const pCity = await pool.query(
+      `INSERT INTO cities (city_key, name, state, lat, lng, data_source, is_demo, provider_name)
+       VALUES ('mumbai', 'Mumbai (Provider Test)', 'Maharashtra', 19.076, 72.8777, 'provider', FALSE, 'test-provider')
+       ON CONFLICT (city_key, data_source) DO UPDATE SET name = EXCLUDED.name
+       RETURNING id`
+    );
+    const pCityId = pCity.rows[0].id;
+    const pCity2 = await pool.query(
+      `INSERT INTO cities (city_key, name, state, lat, lng, data_source, is_demo, provider_name)
+       VALUES ('delhi', 'Delhi (Provider Test)', 'Delhi', 28.6139, 77.209, 'provider', FALSE, 'test-provider')
+       ON CONFLICT (city_key, data_source) DO UPDATE SET name = EXCLUDED.name
+       RETURNING id`
+    );
+    const pCity2Id = pCity2.rows[0].id;
+
+    const pLoc2 = await pool.query(
+      `INSERT INTO localities (city_id, slug, name, lat, lng, data_source, is_demo)
+       VALUES ($1, 'saket', 'Saket', 28.5245, 77.2066, 'provider', FALSE)
+       ON CONFLICT (city_id, slug, data_source) DO UPDATE SET name = EXCLUDED.name
+       RETURNING id`,
+      [pCity2Id]
+    );
+    const pLoc2Id = pLoc2.rows[0].id;
+
+    const pMovie = await pool.query(
+      `INSERT INTO movies (
+         movie_key, slug, title, primary_language, certification, duration_minutes,
+         release_date, release_status, data_source, is_demo, provider_name
+       )
+       VALUES ('kaveri-gold', 'kaveri-gold', 'Kaveri Gold (Provider Test)', 'Tamil', 'UA 13+', 160, '2026-12-04', 'now_showing', 'provider', FALSE, 'test-provider')
+       ON CONFLICT (movie_key, data_source) DO UPDATE SET title = EXCLUDED.title
+       RETURNING id`
+    );
+    const pMovieId = pMovie.rows[0].id;
+
+    const pCinema = await pool.query(
+      `INSERT INTO cinemas (cinema_key, city_id, name, area, lat, lng, data_source, is_demo, provider_name)
+       VALUES ('del-cp-regal', $1, 'Provider Cinema', 'Bandra', 19.06, 72.83, 'provider', FALSE, 'test-provider')
+       ON CONFLICT (cinema_key, data_source) DO UPDATE SET name = EXCLUDED.name
+       RETURNING id`,
+      [pCityId]
+    );
+    const pCinemaId = pCinema.rows[0].id;
+
+    // Confirm cross-city locality_id is REJECTED by composite FK
+    let rejectedCrossCityLoc = false;
+    try {
+      await pool.query(
+        `UPDATE cinemas SET locality_id = $1 WHERE id = $2`,
+        [pLoc2Id, pCinemaId]
+      );
+    } catch {
+      rejectedCrossCityLoc = true;
+    }
+    assert(rejectedCrossCityLoc, 'Composite FK failed to reject cross-city locality_id on cinemas', errors);
+
+    // Confirm cross-city showtime.city_id is REJECTED by composite FK
+    let rejectedCrossCityShowtime = false;
+    try {
+      await pool.query(
+        `INSERT INTO showtimes (
+           slot_key, movie_id, cinema_id, city_id, show_date, starts_at, display_time,
+           period, language, format, seat_tier,
+           base_price_paise, convenience_fee_paise, tax_paise, final_payable_paise,
+           availability, data_source, is_demo, provider_name
+         ) VALUES (
+           'bad-city-slot', $1, $2, $3, '2026-12-21', '2026-12-21T14:00:00Z', '07:30 PM',
+           'Evening', 'Tamil', '2D', 'Classic',
+           20000, 2000, 360, 22360,
+           'available', 'provider', FALSE, 'test-provider'
+         )`,
+        [pMovieId, pCinemaId, pCity2Id]
+      );
+    } catch {
+      rejectedCrossCityShowtime = true;
+    }
+    assert(rejectedCrossCityShowtime, 'Composite FK failed to reject cross-city showtime.city_id', errors);
+
+    // Confirm cross-source movie/cinema link is REJECTED
+    const demoCinema = await pool.query(`SELECT id, city_id FROM cinemas WHERE data_source='demo' LIMIT 1`);
+    let rejectedCrossSource = false;
+    try {
+      await pool.query(
+        `INSERT INTO showtimes (
+           slot_key, movie_id, cinema_id, city_id, show_date, starts_at, display_time,
+           period, language, format, seat_tier,
+           base_price_paise, convenience_fee_paise, tax_paise, final_payable_paise,
+           availability, data_source, is_demo, provider_name
+         ) VALUES (
+           'bad-source-slot', $1, $2, $3, '2026-12-21', '2026-12-21T14:00:00Z', '07:30 PM',
+           'Evening', 'Tamil', '2D', 'Classic',
+           20000, 2000, 360, 22360,
+           'available', 'demo', TRUE, 'test-provider'
+         )`,
+        [pMovieId, demoCinema.rows[0].id, demoCinema.rows[0].city_id]
+      );
+    } catch {
+      rejectedCrossSource = true;
+    }
+    assert(rejectedCrossSource, 'Composite FK failed to reject cross-source movie/cinema link', errors);
+
+    // Confirm pricing sum CHECK constraint rejects bad final_payable_paise
+    let rejectedBadTotal = false;
+    try {
+      await pool.query(
+        `INSERT INTO showtimes (
+           slot_key, movie_id, cinema_id, city_id, show_date, starts_at, display_time,
+           period, language, format, seat_tier,
+           base_price_paise, convenience_fee_paise, tax_paise, final_payable_paise,
+           availability, data_source, is_demo, provider_name
+         ) VALUES (
+           'bad-sum-slot', $1, $2, $3, '2026-12-21', '2026-12-21T14:00:00Z', '07:30 PM',
+           'Evening', 'Tamil', '2D', 'Classic',
+           20000, 2000, 360, 99999,
+           'available', 'provider', FALSE, 'test-provider'
+         )`,
+        [pMovieId, pCinemaId, pCityId]
+      );
+    } catch {
+      rejectedBadTotal = true;
+    }
+    assert(rejectedBadTotal, 'CHECK constraint failed to reject mismatched final_payable_paise', errors);
+
+    // Confirm ON DELETE SET NULL (locality_id) keeps cinema city_id & data_source intact
+    const pLoc1 = await pool.query(
+      `INSERT INTO localities (city_id, slug, name, lat, lng, data_source, is_demo)
+       VALUES ($1, 'bandra', 'Bandra', 19.06, 72.83, 'provider', FALSE)
+       ON CONFLICT (city_id, slug, data_source) DO UPDATE SET name = EXCLUDED.name
+       RETURNING id`,
+      [pCityId]
+    );
+    await pool.query(`UPDATE cinemas SET locality_id = $1 WHERE id = $2`, [pLoc1.rows[0].id, pCinemaId]);
+    await pool.query(`DELETE FROM localities WHERE id = $1`, [pLoc1.rows[0].id]);
+    const afterLocDelete = await pool.query(`SELECT locality_id, city_id, data_source FROM cinemas WHERE id = $1`, [pCinemaId]);
+    assert(
+      afterLocDelete.rows[0].locality_id === null &&
+        afterLocDelete.rows[0].city_id === pCityId &&
+        afterLocDelete.rows[0].data_source === 'provider',
+      'Column-list ON DELETE SET NULL (locality_id) did not preserve city_id/data_source',
+      errors
+    );
+
+    // Confirm repository scope isolation
+    const demoRepo = createCinemaDbRepository(pool, { dataSource: 'demo' });
+    const providerRepo = createCinemaDbRepository(pool, { dataSource: 'provider' });
+    const demoMovies = await demoRepo.getMovies({ cityId: 'mumbai' });
+    const providerMovies = await providerRepo.getMovies({ cityId: 'mumbai' });
+    assert(
+      demoMovies.every((m) => m.isDemo === true) &&
+        providerMovies.length === 1 &&
+        providerMovies[0].isDemo === false &&
+        providerMovies[0].slug === 'kaveri-gold',
+      'Repository data_source isolation failed',
+      errors
+    );
+
+    // Check zero orphan provider_external_ids
+    const orphans = await pool.query(`
+      SELECT COUNT(*)::int AS cnt
+      FROM provider_external_ids pei
+      WHERE (pei.entity_type = 'city' AND NOT EXISTS (SELECT 1 FROM cities c WHERE c.id = pei.internal_id))
+         OR (pei.entity_type = 'movie' AND NOT EXISTS (SELECT 1 FROM movies m WHERE m.id = pei.internal_id))
+         OR (pei.entity_type = 'cinema' AND NOT EXISTS (SELECT 1 FROM cinemas cin WHERE cin.id = pei.internal_id))
+    `);
+    assert(orphans.rows[0].cnt === 0, `Found ${orphans.rows[0].cnt} orphan provider_external_ids`, errors);
+
+    // Clean up test provider rows
+    await pool.query(`DELETE FROM showtimes WHERE data_source = 'provider' AND provider_name = 'test-provider'`);
+    await pool.query(`DELETE FROM cinemas WHERE data_source = 'provider' AND provider_name = 'test-provider'`);
+    await pool.query(`DELETE FROM movies WHERE data_source = 'provider' AND provider_name = 'test-provider'`);
+    await pool.query(`DELETE FROM localities WHERE data_source = 'provider'`);
+    await pool.query(`DELETE FROM cities WHERE data_source = 'provider' AND provider_name = 'test-provider'`);
+
+    results.push({ label: 'PG Constraints & Coexistence', detail: 'Coexistence, composite FKs, paise CHECK, SET NULL, isolation & orphan check passed' });
+  } finally {
+    await pool.end();
+  }
+}
+
+async function main() {
+  const results = [];
+  const errors = [];
+
+  await runStaticChecks(results, errors);
+
+  if (process.env.DATABASE_URL?.trim()) {
+    await runLivePostgresTests(results, errors);
+  } else {
+    results.push({
+      label: 'PG Live Integration',
+      detail: 'SKIPPED (DATABASE_URL not set — runs in GitHub Actions postgres:16 job)',
+    });
+  }
+
+  console.log('--- CINECOMPARE DATABASE CHECK REPORT ---');
+  for (const r of results) {
+    console.log(`${r.detail.startsWith('SKIPPED') ? 'SKIP' : 'PASS'}  ${r.label} — ${r.detail}`);
+  }
+  console.log(`\nSUMMARY: ${results.filter((r) => !r.detail.startsWith('SKIPPED')).length} passed, ${errors.length} failed`);
+  if (errors.length > 0) {
+    console.error('FAILURES:', errors);
+    process.exitCode = 1;
+  }
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

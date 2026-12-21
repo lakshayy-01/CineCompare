@@ -1,0 +1,86 @@
+name: CineCompare CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Typecheck, Test & Build (Demo Mode)
+    runs-on: ubuntu-latest
+    env:
+      VITE_DATA_ADAPTER_MODE: demo
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: TypeScript check
+        run: ./node_modules/.bin/tsc --noEmit -p tsconfig.json
+
+      - name: Run automated test suite
+        run: npm test
+
+      - name: Run static database schema checks
+        run: npm run test:db
+
+      - name: Production build (demo mode)
+        run: npm run build
+
+  verify-postgres:
+    name: PostgreSQL 16 Migrations, Seed & Integration Tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: cinecompare_ci
+          POSTGRES_PASSWORD: ci_local_only_not_a_secret
+          POSTGRES_DB: cinecompare_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U cinecompare_ci -d cinecompare_test"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=5
+    env:
+      DATABASE_URL: postgres://cinecompare_ci:ci_local_only_not_a_secret@127.0.0.1:5432/cinecompare_test
+      CINECOMPARE_DB_DATA_SCOPE: demo
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run database migrations
+        run: npm run db:migrate
+
+      - name: Seed demo dataset (1st run)
+        run: npm run db:seed:demo
+
+      - name: Seed demo dataset (2nd run idempotency check)
+        run: npm run db:seed:demo
+
+      - name: Run PostgreSQL integration & integrity tests
+        run: npm run test:db
