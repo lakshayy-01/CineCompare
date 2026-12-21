@@ -37,7 +37,7 @@ export function createTmdbMovieMatchReview({ pool } = {}) {
     if (typeof providerName !== 'string' || !providerName.trim()) {
       throw new TypeError('providerName is required.');
     }
-    if (typeof externalId !== 'string' || !/^\\d+$/.test(externalId)) {
+    if (typeof externalId !== 'string' || !/^\d+$/.test(externalId)) {
       throw new TypeError('externalId must be a numeric provider ID string.');
     }
     if (!['approve', 'reject'].includes(decision)) {
