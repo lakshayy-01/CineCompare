@@ -82,7 +82,7 @@ TMDB remains movie metadata only; it is not a cinema-showtime or seat-inventory 
 
 ## Next milestone
 
-**Phase 6D.7 — First Authorized Provider Adapter** begins only after one provider supplies written authorization and a usable contract. Until then, continue with provider-neutral contract tests and demo-mode QA; do not label any data as live.
+**Phase 6D.7A — Backend Production Readiness** can proceed without a provider: harden the proxy, verify database operations, add operational checks, and document deployment gates while keeping demo mode enabled. **Phase 6D.7B — First Authorized Provider Adapter** begins only after one provider supplies written authorization and a usable contract. Until then, continue with provider-neutral contract tests and demo-mode QA; do not label any data as live.
 
 ## Minor-founder safety note
 
