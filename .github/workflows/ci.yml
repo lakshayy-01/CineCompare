@@ -4,7 +4,7 @@ on:
   push:
     branches: [main, master]
   pull_request:
-    branches: [main, master]
+    branches: [main, master, phase-6d3-tmdb-metadata]
 
 permissions:
   contents: read
@@ -39,6 +39,9 @@ jobs:
 
       - name: Run provider sync framework tests
         run: npm run test:sync
+
+      - name: Run TMDB provider foundation tests (mocked; no network)
+        run: npm run test:tmdb
 
       - name: Production build (demo mode)
         run: npm run build
