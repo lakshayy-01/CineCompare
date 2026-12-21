@@ -13,7 +13,7 @@ function assert(condition, message, errors) {
 
 function callProxy(proxy, method, urlPath, headers = {}) {
   return new Promise((resolve) => {
-    const req = { method, url: urlPath, headers };
+    const req = { method, url: urlPath, headers, socket: { remoteAddress: headers['x-test-ip'] || '127.0.0.1' } };
     let statusCode = 200;
     let resHeaders = {};
     let body = '';
@@ -246,6 +246,27 @@ async function main() {
       'Proxy status check failed',
       errors
     );
+    assert(
+      health.headers['X-Content-Type-Options'] === 'nosniff' &&
+        health.headers['X-Frame-Options'] === 'DENY' &&
+        health.headers['Cache-Control'] === 'no-store',
+      'Proxy security response headers missing',
+      errors
+    );
+    const limitedProxy = createProxyServer({ rateLimitMax: 2, rateLimitWindowMs: 60_000 });
+    await callProxy(limitedProxy, 'GET', '/api/health', { 'x-test-ip': '198.51.100.10' });
+    await callProxy(limitedProxy, 'GET', '/api/health', { 'x-test-ip': '198.51.100.10' });
+    const limited = await callProxy(limitedProxy, 'GET', '/api/health', { 'x-test-ip': '198.51.100.10' });
+    const separatePeer = await callProxy(limitedProxy, 'GET', '/api/health', { 'x-test-ip': '198.51.100.11' });
+    assert(
+      limited.statusCode === 429 &&
+        limited.headers['Retry-After'] &&
+        separatePeer.statusCode === 200,
+      'Proxy per-peer rate limit check failed',
+      errors
+    );
+    const longUrl = await callProxy(proxy, 'GET', `/api/health?${'x'.repeat(2050)}`);
+    assert(longUrl.statusCode === 414, 'Proxy oversized URL check failed', errors);
 
     const origFetch = globalThis.fetch;
     globalThis.fetch = async (urlStr) => {
