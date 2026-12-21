@@ -40,6 +40,9 @@ jobs:
       - name: Run provider sync framework tests
         run: npm run test:sync
 
+      - name: Run TMDB provider foundation tests (mocked; no network)
+        run: npm run test:tmdb
+
       - name: Production build (demo mode)
         run: npm run build
 
