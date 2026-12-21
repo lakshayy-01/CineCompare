@@ -1,6 +1,6 @@
 import http from 'node:http';
 import { URL } from 'node:url';
-import { createDbPool, describeDbTarget, resolveDbDataScope } from './db/client.mjs';
+import { createDbPool, resolveDbDataScope } from './db/client.mjs';
 import { createCinemaDbRepository } from './db/repository.mjs';
 
 /**
