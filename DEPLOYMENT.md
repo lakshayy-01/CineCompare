@@ -51,3 +51,10 @@ CineCompare is currently configured in **illustrative demo mode only** (`VITE_DA
 ## Important Rules
 - Do **not** add real cinema API keys or secrets to any `VITE_*` variable (they are embedded in public browser bundles).
 - Keep the illustrative **DEMO DATA** disclaimers visible until authorized cinema APIs are integrated server-side.
+
+
+## Backend production hardening status (Phase 6D.7A)
+
+The read-only proxy includes conservative defaults for API request rate limiting (120 requests per direct peer per 60 seconds), URL length limits, and baseline security response headers. Tune limits only after observing legitimate traffic and the hosting platform's network topology. The proxy deliberately does not trust `X-Forwarded-For`; if deployed behind a reverse proxy, configure platform-level rate limiting as an additional control and validate the actual socket peer behavior.
+
+Before a production backend launch, separately configure a single exact `CINECOMPARE_ALLOWED_ORIGIN`, server-only database credentials, TLS, database backups/restore drills, monitoring/alerting, and provider authorization. The current CI validates code and PostgreSQL integration in a test container; it does not prove that a production host, DNS, secrets, backups, or monitoring are configured.
