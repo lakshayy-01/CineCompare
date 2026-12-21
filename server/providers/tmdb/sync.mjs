@@ -44,8 +44,8 @@ export function createTmdbMetadataSync({
   if (!client || typeof client.getMovie !== 'function') {
     throw new TypeError('A TMDB client with getMovie() is required.');
   }
-  if (!pool || typeof pool.query !== 'function') {
-    throw new TypeError('A PostgreSQL pool is required.');
+  if (!pool || (typeof pool.connect !== 'function' && typeof pool.query !== 'function')) {
+    throw new TypeError('A PostgreSQL pool or pool-like query client is required.');
   }
 
   async function fetchWithRetry(movieId, signal) {
