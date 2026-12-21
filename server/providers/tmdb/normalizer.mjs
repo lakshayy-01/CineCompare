@@ -1,4 +1,4 @@
-const ISO_DATE = /^\\d{4}-\\d{2}-\\d{2}$/;
+const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
 
 export function normalizeTmdbMovie(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -17,7 +17,7 @@ export function normalizeTmdbMovie(raw) {
         .map((g) => ({ id: Number(g.id), name: g.name.trim() }))
     : [];
 
-  const safePath = (value) => typeof value === 'string' && /^\\/[A-Za-z0-9_./-]+$/.test(value) ? value : null;
+  const safePath = (value) => typeof value === 'string' && /^\/[A-Za-z0-9_./-]+$/.test(value) ? value : null;
   return Object.freeze({
     externalId: String(id),
     title,
