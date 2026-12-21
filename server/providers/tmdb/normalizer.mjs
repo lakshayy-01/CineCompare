@@ -9,7 +9,7 @@ export function normalizeTmdbMovie(raw) {
   if (!Number.isSafeInteger(id) || id <= 0) throw new TypeError('TMDB movie id is invalid.');
   if (!title) throw new TypeError('TMDB movie title is missing.');
 
-  const releaseDate = typeof raw.release_date === 'string' && ISO_DATE.test(raw.release_date)
+  const releaseDate = isRealIsoDate(raw.release_date)
     ? raw.release_date
     : null;
   const genres = Array.isArray(raw.genres)
