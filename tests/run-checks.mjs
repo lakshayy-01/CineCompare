@@ -13,7 +13,7 @@ function assert(condition, message, errors) {
 
 function callProxy(proxy, method, urlPath, headers = {}) {
   return new Promise((resolve) => {
-    const req = { method, url: urlPath, headers };
+    const req = { method, url: urlPath, headers, socket: { remoteAddress: headers['x-test-ip'] || '127.0.0.1' } };
     let statusCode = 200;
     let resHeaders = {};
     let body = '';
@@ -246,6 +246,119 @@ async function main() {
       'Proxy status check failed',
       errors
     );
+    assert(
+      health.headers['X-Content-Type-Options'] === 'nosniff' &&
+        health.headers['X-Frame-Options'] === 'DENY' &&
+        health.headers['Referrer-Policy'] === 'no-referrer' &&
+        health.headers['Cache-Control'] === 'no-store',
+      'Proxy security response headers missing',
+      errors
+    );
+    assert(
+      opt.headers['X-Content-Type-Options'] === 'nosniff' &&
+        opt.headers['X-Frame-Options'] === 'DENY' &&
+        opt.headers['Referrer-Policy'] === 'no-referrer' &&
+        opt.headers['Cache-Control'] === 'no-store' &&
+        opt.headers['Vary'] === 'Origin',
+      'Proxy preflight security headers missing',
+      errors
+    );
+    const limitedProxy = createProxyServer({ rateLimitMax: 2, rateLimitWindowMs: 60_000 });
+    await callProxy(limitedProxy, 'GET', '/api/health', { 'x-test-ip': '198.51.100.10' });
+    await callProxy(limitedProxy, 'GET', '/api/health', { 'x-test-ip': '198.51.100.10' });
+    const limited = await callProxy(limitedProxy, 'GET', '/api/health', { 'x-test-ip': '198.51.100.10' });
+    const separatePeer = await callProxy(limitedProxy, 'GET', '/api/health', { 'x-test-ip': '198.51.100.11' });
+    assert(
+      limited.statusCode === 429 &&
+        limited.headers['Retry-After'] &&
+        separatePeer.statusCode === 200,
+      'Proxy per-peer rate limit check failed',
+      errors
+    );
+    const preflightLimitedProxy = createProxyServer({
+      rateLimitMax: 1,
+      rateLimitWindowMs: 60_000,
+    });
+    const preflight = await callProxy(preflightLimitedProxy, 'OPTIONS', '/api/movies', {
+      'x-test-ip': '198.51.100.30',
+    });
+    const firstGetAfterPreflight = await callProxy(
+      preflightLimitedProxy,
+      'GET',
+      '/api/health',
+      { 'x-test-ip': '198.51.100.30' }
+    );
+    const secondGetAfterPreflight = await callProxy(
+      preflightLimitedProxy,
+      'GET',
+      '/api/health',
+      { 'x-test-ip': '198.51.100.30' }
+    );
+    assert(
+      preflight.statusCode === 204 &&
+        firstGetAfterPreflight.statusCode === 200 &&
+        secondGetAfterPreflight.statusCode === 429,
+      'Proxy OPTIONS preflight should include security headers and not consume the application quota',
+      errors
+    );
+
+    const trustedProxy = createProxyServer({
+      rateLimitMax: 2,
+      rateLimitWindowMs: 60_000,
+      trustedProxyIps: ['203.0.113.10'],
+    });
+    const proxyHeadersFor = (clientIp) => ({
+      'x-test-ip': '203.0.113.10',
+      // A spoofed left-most value must not override the true client nearest the trusted proxy.
+      'x-forwarded-for': `192.0.2.99, ${clientIp}`,
+    });
+    await callProxy(trustedProxy, 'GET', '/api/health', proxyHeadersFor('198.51.100.20'));
+    await callProxy(trustedProxy, 'GET', '/api/health', proxyHeadersFor('198.51.100.20'));
+    const limitedForwardedClient = await callProxy(
+      trustedProxy,
+      'GET',
+      '/api/health',
+      proxyHeadersFor('198.51.100.20')
+    );
+    const separateForwardedClient = await callProxy(
+      trustedProxy,
+      'GET',
+      '/api/health',
+      proxyHeadersFor('198.51.100.21')
+    );
+    assert(
+      limitedForwardedClient.statusCode === 429 &&
+        separateForwardedClient.statusCode === 200,
+      'Trusted proxy client-IP rate-limit isolation failed',
+      errors
+    );
+
+    const untrustedForwardedProxy = createProxyServer({
+      rateLimitMax: 1,
+      rateLimitWindowMs: 60_000,
+      trustedProxyIps: ['203.0.113.10'],
+    });
+    await callProxy(untrustedForwardedProxy, 'GET', '/api/health', {
+      'x-test-ip': '198.51.100.70',
+      'x-forwarded-for': '198.51.100.71',
+    });
+    const spoofedForwardedIp = await callProxy(
+      untrustedForwardedProxy,
+      'GET',
+      '/api/health',
+      {
+        'x-test-ip': '198.51.100.70',
+        'x-forwarded-for': '198.51.100.72',
+      }
+    );
+    assert(
+      spoofedForwardedIp.statusCode === 429,
+      'Untrusted X-Forwarded-For header must not bypass peer rate limiting',
+      errors
+    );
+
+    const longUrl = await callProxy(proxy, 'GET', `/api/health?${'x'.repeat(2050)}`);
+    assert(longUrl.statusCode === 414, 'Proxy oversized URL check failed', errors);
 
     const origFetch = globalThis.fetch;
     globalThis.fetch = async (urlStr) => {

@@ -51,3 +51,10 @@ CineCompare is currently configured in **illustrative demo mode only** (`VITE_DA
 ## Important Rules
 - Do **not** add real cinema API keys or secrets to any `VITE_*` variable (they are embedded in public browser bundles).
 - Keep the illustrative **DEMO DATA** disclaimers visible until authorized cinema APIs are integrated server-side.
+
+
+## Backend production hardening status (Phase 6D.7A)
+
+The read-only proxy includes conservative defaults for API request rate limiting (120 requests per client key per 60 seconds), URL length limits, and baseline security response headers. It ignores `X-Forwarded-For` by default. To use a forwarded client address, set `CINECOMPARE_TRUSTED_PROXY_IPS` to comma-separated, exact IP addresses of the directly connected reverse proxies. The proxy accepts forwarded addresses only when the socket peer exactly matches this allowlist, then walks the forwarded chain from right to left and selects the first untrusted valid IP. CIDR ranges are not supported; invalid forwarded chains fall back to the direct peer. Never derive this allowlist from request data. If your hosting provider uses dynamic proxy IPs, leave this setting empty and configure per-client rate limiting at the hosting edge/WAF; the in-process peer limiter must not be treated as the only production control.
+
+Before a production backend launch, separately configure a single exact `CINECOMPARE_ALLOWED_ORIGIN`, server-only database credentials, TLS, database backups/restore drills, monitoring/alerting, and provider authorization. If the app is behind a reverse proxy, verify the peer-IP/forwarded-IP configuration against the real hosting topology and enable edge/WAF per-client limits. The current CI validates code and PostgreSQL integration in a test container; it does not prove that a production host, DNS, secrets, backups, or monitoring are configured.

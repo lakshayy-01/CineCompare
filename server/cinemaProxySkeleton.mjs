@@ -1,6 +1,7 @@
 import http from 'node:http';
+import { isIP } from 'node:net';
 import { URL } from 'node:url';
-import { createDbPool, describeDbTarget, resolveDbDataScope } from './db/client.mjs';
+import { createDbPool, resolveDbDataScope } from './db/client.mjs';
 import { createCinemaDbRepository } from './db/repository.mjs';
 
 /**
@@ -20,16 +21,77 @@ import { createCinemaDbRepository } from './db/repository.mjs';
 const PORT = Number(process.env.CINECOMPARE_PROXY_PORT || 8787);
 const ALLOWED_ORIGIN = process.env.CINECOMPARE_ALLOWED_ORIGIN || 'http://localhost:5173';
 const PROVIDER_NAME = process.env.CINECOMPARE_PROVIDER_NAME || '';
+const MAX_REQUEST_URL_LENGTH = 2048;
 
-function sendJson(res, statusCode, payload) {
+function resolvePositiveInteger(raw, fallback) {
+  const value = Number(raw);
+  return Number.isSafeInteger(value) && value > 0 ? value : fallback;
+}
+
+function normalizeIp(value) {
+  const candidate = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  if (candidate.startsWith('::ffff:')) {
+    const mappedIpv4 = candidate.slice('::ffff:'.length);
+    if (isIP(mappedIpv4) === 4) return mappedIpv4;
+  }
+  return isIP(candidate) ? candidate : null;
+}
+
+function parseTrustedProxyIps(value) {
+  const entries = Array.isArray(value)
+    ? value
+    : typeof value === 'string'
+      ? value.split(',')
+      : [];
+  return new Set(entries.map(normalizeIp).filter(Boolean));
+}
+
+function resolveClientIp(req, trustedProxyIps) {
+  const peer = normalizeIp(req.socket?.remoteAddress) || 'unknown';
+  if (peer === 'unknown' || !trustedProxyIps.has(peer)) return peer;
+
+  const forwardedHeader = req.headers?.['x-forwarded-for'];
+  if (typeof forwardedHeader !== 'string') return peer;
+
+  const forwardedIps = forwardedHeader.split(',').map(normalizeIp);
+  if (forwardedIps.length === 0 || forwardedIps.some((ip) => !ip)) return peer;
+
+  // Walk from the directly connected proxy toward the client. This ignores
+  // attacker-supplied entries to the left of the first untrusted hop.
+  const chain = [...forwardedIps, peer];
+  let index = chain.length - 1;
+  while (index > 0 && trustedProxyIps.has(chain[index])) index -= 1;
+  return chain[index] || peer;
+}
+
+function sendJson(res, statusCode, payload, extraHeaders = {}) {
   res.writeHead(statusCode, {
     'Content-Type': 'application/json; charset=utf-8',
     'Access-Control-Allow-Origin': ALLOWED_ORIGIN,
     'Access-Control-Allow-Methods': 'GET, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type, Accept',
     'Cache-Control': 'no-store',
+    'Vary': 'Origin',
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'DENY',
+    'Referrer-Policy': 'no-referrer',
+    ...extraHeaders,
   });
   res.end(JSON.stringify(payload, null, 2));
+}
+
+function sendOptions(res) {
+  res.writeHead(204, {
+    'Access-Control-Allow-Origin': ALLOWED_ORIGIN,
+    'Access-Control-Allow-Methods': 'GET, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, Accept',
+    'Cache-Control': 'no-store',
+    'Vary': 'Origin',
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'DENY',
+    'Referrer-Policy': 'no-referrer',
+  });
+  res.end();
 }
 
 function unconfiguredPayload(endpoint, query) {
@@ -74,6 +136,46 @@ export function createProxyServer(options = {}) {
   let repository = options.repository ?? null;
   let dbInitError = null;
   let dbScope = null;
+  const rateLimitMax = resolvePositiveInteger(
+    options.rateLimitMax ?? process.env.CINECOMPARE_RATE_LIMIT_MAX,
+    120
+  );
+  const rateLimitWindowMs = resolvePositiveInteger(
+    options.rateLimitWindowMs ?? process.env.CINECOMPARE_RATE_LIMIT_WINDOW_MS,
+    60_000
+  );
+  const trustedProxyIps = parseTrustedProxyIps(
+    options.trustedProxyIps ?? process.env.CINECOMPARE_TRUSTED_PROXY_IPS
+  );
+  const rateLimitBuckets = new Map();
+
+  function consumeRateLimit(req, now = Date.now()) {
+    // Forwarded client IPs are accepted only when the direct peer is allowlisted.
+    const key = resolveClientIp(req, trustedProxyIps);
+    let bucket = rateLimitBuckets.get(key);
+    if (!bucket || now >= bucket.resetAt) {
+      bucket = { count: 0, resetAt: now + rateLimitWindowMs };
+      rateLimitBuckets.set(key, bucket);
+    }
+    bucket.count += 1;
+
+    // Bound memory use if the service receives many distinct peer addresses.
+    if (rateLimitBuckets.size > 10_000) {
+      for (const [address, entry] of rateLimitBuckets) {
+        if (now >= entry.resetAt) rateLimitBuckets.delete(address);
+      }
+      if (rateLimitBuckets.size > 10_000) {
+        const oldestKey = rateLimitBuckets.keys().next().value;
+        if (oldestKey !== undefined && oldestKey !== key) rateLimitBuckets.delete(oldestKey);
+      }
+    }
+
+    return {
+      allowed: bucket.count <= rateLimitMax,
+      remaining: Math.max(0, rateLimitMax - bucket.count),
+      retryAfterSeconds: Math.max(1, Math.ceil((bucket.resetAt - now) / 1000)),
+    };
+  }
 
   if (!repository && options.autoConnectDb !== false && process.env.DATABASE_URL?.trim()) {
     try {
@@ -94,13 +196,36 @@ export function createProxyServer(options = {}) {
         return;
       }
 
-      if (req.method === 'OPTIONS') {
-        res.writeHead(204, {
-          'Access-Control-Allow-Origin': ALLOWED_ORIGIN,
-          'Access-Control-Allow-Methods': 'GET, OPTIONS',
-          'Access-Control-Allow-Headers': 'Content-Type, Accept',
+      if (req.url.length > MAX_REQUEST_URL_LENGTH) {
+        sendJson(res, 414, {
+          error: 'URI_TOO_LONG',
+          message: `Request URL must not exceed ${MAX_REQUEST_URL_LENGTH} characters.`,
         });
-        res.end();
+        return;
+      }
+
+      // CORS preflight is not an application data request. It still receives
+      // the same baseline security headers and can be rate-limited at the edge.
+      if (req.method === 'OPTIONS') {
+        sendOptions(res);
+        return;
+      }
+
+      const rate = consumeRateLimit(req);
+      if (!rate.allowed) {
+        sendJson(
+          res,
+          429,
+          {
+            error: 'RATE_LIMITED',
+            message: 'Too many requests. Please retry after the indicated delay.',
+          },
+          {
+            'Retry-After': String(rate.retryAfterSeconds),
+            'X-RateLimit-Limit': String(rateLimitMax),
+            'X-RateLimit-Remaining': '0',
+          }
+        );
         return;
       }
 
@@ -137,8 +262,8 @@ export function createProxyServer(options = {}) {
           providerConfigured: Boolean(PROVIDER_NAME),
           databaseConfigured: dbConfigured,
           dataScope: dbScope,
-          databaseTarget: pool ? describeDbTarget() : null,
-          databaseError: dbInitError,
+          // Avoid exposing infrastructure hostnames or raw initialization errors publicly.
+          databaseError: dbInitError ? 'Database initialization failed.' : null,
           freshness,
           timestamp: new Date().toISOString(),
         });
