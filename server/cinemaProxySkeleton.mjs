@@ -1,4 +1,5 @@
 import http from 'node:http';
+import { isIP } from 'node:net';
 import { URL } from 'node:url';
 import { createDbPool, resolveDbDataScope } from './db/client.mjs';
 import { createCinemaDbRepository } from './db/repository.mjs';
@@ -27,6 +28,42 @@ function resolvePositiveInteger(raw, fallback) {
   return Number.isSafeInteger(value) && value > 0 ? value : fallback;
 }
 
+function normalizeIp(value) {
+  const candidate = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  if (candidate.startsWith('::ffff:')) {
+    const mappedIpv4 = candidate.slice('::ffff:'.length);
+    if (isIP(mappedIpv4) === 4) return mappedIpv4;
+  }
+  return isIP(candidate) ? candidate : null;
+}
+
+function parseTrustedProxyIps(value) {
+  const entries = Array.isArray(value)
+    ? value
+    : typeof value === 'string'
+      ? value.split(',')
+      : [];
+  return new Set(entries.map(normalizeIp).filter(Boolean));
+}
+
+function resolveClientIp(req, trustedProxyIps) {
+  const peer = normalizeIp(req.socket?.remoteAddress) || 'unknown';
+  if (peer === 'unknown' || !trustedProxyIps.has(peer)) return peer;
+
+  const forwardedHeader = req.headers?.['x-forwarded-for'];
+  if (typeof forwardedHeader !== 'string') return peer;
+
+  const forwardedIps = forwardedHeader.split(',').map(normalizeIp);
+  if (forwardedIps.length === 0 || forwardedIps.some((ip) => !ip)) return peer;
+
+  // Walk from the directly connected proxy toward the client. This ignores
+  // attacker-supplied entries to the left of the first untrusted hop.
+  const chain = [...forwardedIps, peer];
+  let index = chain.length - 1;
+  while (index > 0 && trustedProxyIps.has(chain[index])) index -= 1;
+  return chain[index] || peer;
+}
+
 function sendJson(res, statusCode, payload, extraHeaders = {}) {
   res.writeHead(statusCode, {
     'Content-Type': 'application/json; charset=utf-8',
@@ -41,6 +78,20 @@ function sendJson(res, statusCode, payload, extraHeaders = {}) {
     ...extraHeaders,
   });
   res.end(JSON.stringify(payload, null, 2));
+}
+
+function sendOptions(res) {
+  res.writeHead(204, {
+    'Access-Control-Allow-Origin': ALLOWED_ORIGIN,
+    'Access-Control-Allow-Methods': 'GET, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, Accept',
+    'Cache-Control': 'no-store',
+    'Vary': 'Origin',
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'DENY',
+    'Referrer-Policy': 'no-referrer',
+  });
+  res.end();
 }
 
 function unconfiguredPayload(endpoint, query) {
@@ -93,11 +144,14 @@ export function createProxyServer(options = {}) {
     options.rateLimitWindowMs ?? process.env.CINECOMPARE_RATE_LIMIT_WINDOW_MS,
     60_000
   );
+  const trustedProxyIps = parseTrustedProxyIps(
+    options.trustedProxyIps ?? process.env.CINECOMPARE_TRUSTED_PROXY_IPS
+  );
   const rateLimitBuckets = new Map();
 
   function consumeRateLimit(req, now = Date.now()) {
-    // Use the direct socket peer. Do not trust caller-controlled X-Forwarded-For.
-    const key = req.socket?.remoteAddress || 'unknown';
+    // Forwarded client IPs are accepted only when the direct peer is allowlisted.
+    const key = resolveClientIp(req, trustedProxyIps);
     let bucket = rateLimitBuckets.get(key);
     if (!bucket || now >= bucket.resetAt) {
       bucket = { count: 0, resetAt: now + rateLimitWindowMs };
@@ -150,6 +204,13 @@ export function createProxyServer(options = {}) {
         return;
       }
 
+      // CORS preflight is not an application data request. It still receives
+      // the same baseline security headers and can be rate-limited at the edge.
+      if (req.method === 'OPTIONS') {
+        sendOptions(res);
+        return;
+      }
+
       const rate = consumeRateLimit(req);
       if (!rate.allowed) {
         sendJson(
@@ -165,16 +226,6 @@ export function createProxyServer(options = {}) {
             'X-RateLimit-Remaining': '0',
           }
         );
-        return;
-      }
-
-      if (req.method === 'OPTIONS') {
-        res.writeHead(204, {
-          'Access-Control-Allow-Origin': ALLOWED_ORIGIN,
-          'Access-Control-Allow-Methods': 'GET, OPTIONS',
-          'Access-Control-Allow-Headers': 'Content-Type, Accept',
-        });
-        res.end();
         return;
       }
 
