@@ -7,6 +7,7 @@ import { CineLogo } from '../ui/CineLogo';
 export function Footer() {
   const { cities, setCityId } = useLocation();
   const isDemoMode = activeAdapter.sourceMode === 'illustrative-demo';
+  const isUnconfiguredProxy = activeAdapter.sourceMode === 'unconfigured-proxy';
 
   return (
     <footer className="relative mt-24 border-t border-white/[0.07] bg-[#05060A]">
@@ -62,7 +63,7 @@ export function Footer() {
 
             <div>
               <h3 className="text-[11px] font-semibold uppercase tracking-[0.2em] text-[#D4AF5F]">
-                {isDemoMode ? 'Demo Cities' : 'Supported Cities'}
+                {isDemoMode ? 'Demo Cities' : isUnconfiguredProxy ? 'Preview Cities' : 'Supported Cities'}
               </h3>
               <ul className="mt-4 space-y-2.5 text-sm text-[#949FB6]">
                 {cities.map((city) => (
@@ -99,11 +100,13 @@ export function Footer() {
         <div className="mt-12 flex flex-col items-start justify-between gap-3 border-t border-white/[0.06] pt-6 text-xs text-[#6C768E] sm:flex-row sm:items-center">
           <p>
             © {new Date().getFullYear()} CineCompare ·{' '}
-            {isDemoMode ? 'Illustrative Frontend Preview.' : 'Adapter-Connected Preview.'}
+            {isDemoMode ? 'Illustrative Frontend Preview.' : isUnconfiguredProxy ? 'Backend Proxy Preview (Provider Not Configured).' : 'Authorized Provider Connected.'}
           </p>
           <p>
             {isDemoMode
               ? 'All movies, cinemas, fees & showtimes shown are fictional demo samples in INR (₹).'
+              : isUnconfiguredProxy
+              ? 'No authorized cinema provider is connected; live showtimes and prices are unavailable.'
               : 'Source attribution reflects active server-configured provider metadata.'}
           </p>
         </div>

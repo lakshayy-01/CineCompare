@@ -112,7 +112,7 @@ export function createHttpCinemaAdapter(options: HttpAdapterOptions): CinemaData
   }
 
   return {
-    sourceMode: 'authorized-live',
+    sourceMode: 'unconfigured-proxy',
     disclaimer:
       'Connected via backend proxy skeleton. No authorized cinema API provider is configured unless explicitly provisioned server-side.',
 
