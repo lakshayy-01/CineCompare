@@ -256,6 +256,15 @@ async function main() {
           validDateReadCount++;
           return [];
         },
+        async getMovieBySlug() {
+          return null;
+        },
+        async getCinemaById() {
+          return null;
+        },
+        async getCities() {
+          throw new Error('postgres://user:private-password@db.example/cinecompare');
+        },
       },
     });
     const impossibleDate = await callProxy(
@@ -277,6 +286,66 @@ async function main() {
       errors
     );
     pass('Proxy Date Validation', 'Rejects impossible dates and accepts valid leap days');
+
+    const invalidShowtimesDate = await callProxy(
+      dateValidationProxy,
+      'GET',
+      '/api/showtimes?movieId=kaveri-gold&cityId=delhi&dateKey=2026-02-30'
+    );
+    const invalidCityShowtimesDate = await callProxy(
+      dateValidationProxy,
+      'GET',
+      '/api/city-showtimes?cityId=delhi&dateKey=not-a-date'
+    );
+    const invalidCinemaShowtimesDate = await callProxy(
+      dateValidationProxy,
+      'GET',
+      '/api/cinemas/del-cp-regal/showtimes?dateKey=2026-13-01'
+    );
+    const missingCinemaCity = await callProxy(dateValidationProxy, 'GET', '/api/cinemas');
+    const missingShowtimesParams = await callProxy(dateValidationProxy, 'GET', '/api/showtimes');
+    const missingCityShowtimesParams = await callProxy(dateValidationProxy, 'GET', '/api/city-showtimes');
+    const missingDealsCity = await callProxy(dateValidationProxy, 'GET', '/api/deals');
+    const missingSearchCity = await callProxy(dateValidationProxy, 'GET', '/api/search?q=kaveri');
+    const missingMovie = await callProxy(dateValidationProxy, 'GET', '/api/movies/unknown-movie');
+    const missingCinema = await callProxy(dateValidationProxy, 'GET', '/api/cinemas/unknown-cinema');
+    const failedDbRead = await callProxy(dateValidationProxy, 'GET', '/api/cities');
+    assert(
+      [invalidShowtimesDate, invalidCityShowtimesDate, invalidCinemaShowtimesDate].every(
+        (r) => r.statusCode === 400 && JSON.parse(r.body).error
+      ),
+      'Showtime endpoints must reject invalid calendar dates',
+      errors
+    );
+    assert(
+      missingCinemaCity.statusCode === 400 &&
+        missingShowtimesParams.statusCode === 400 &&
+        missingCityShowtimesParams.statusCode === 400 &&
+        missingDealsCity.statusCode === 400 &&
+        missingSearchCity.statusCode === 400,
+      'Required API query parameters must return HTTP 400',
+      errors
+    );
+    assert(
+      missingMovie.statusCode === 404 &&
+        JSON.parse(missingMovie.body).error === 'MOVIE_NOT_FOUND' &&
+        missingCinema.statusCode === 404 &&
+        JSON.parse(missingCinema.body).error === 'CINEMA_NOT_FOUND',
+      'Missing movie/cinema resources must return their documented 404 errors',
+      errors
+    );
+    assert(
+      failedDbRead.statusCode === 500 &&
+        JSON.parse(failedDbRead.body).error === 'INTERNAL_SERVER_ERROR' &&
+        !failedDbRead.body.includes('private-password') &&
+        !failedDbRead.body.includes('db.example'),
+      'Database errors must be sanitized before returning HTTP responses',
+      errors
+    );
+    pass(
+      'API Contract Errors',
+      'Invalid params=400, missing resources=404, internal DB errors=500 with secret redaction'
+    );
     assert(
       health.headers['X-Content-Type-Options'] === 'nosniff' &&
         health.headers['X-Frame-Options'] === 'DENY' &&
