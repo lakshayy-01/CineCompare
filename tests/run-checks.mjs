@@ -246,6 +246,37 @@ async function main() {
       'Proxy status check failed',
       errors
     );
+
+    let validDateReadCount = 0;
+    const dateValidationProxy = createProxyServer({
+      dataSource: 'demo',
+      repository: {
+        dataSource: 'demo',
+        async getMovies() {
+          validDateReadCount++;
+          return [];
+        },
+      },
+    });
+    const impossibleDate = await callProxy(
+      dateValidationProxy,
+      'GET',
+      '/api/movies?dateKey=2026-02-30'
+    );
+    const leapDate = await callProxy(
+      dateValidationProxy,
+      'GET',
+      '/api/movies?dateKey=2024-02-29'
+    );
+    assert(
+      impossibleDate.statusCode === 400 &&
+        JSON.parse(impossibleDate.body).error === 'INVALID_DATE_KEY' &&
+        leapDate.statusCode === 200 &&
+        validDateReadCount === 1,
+      'Proxy must reject impossible calendar dates while accepting valid leap days',
+      errors
+    );
+    pass('Proxy Date Validation', 'Rejects impossible dates and accepts valid leap days');
     assert(
       health.headers['X-Content-Type-Options'] === 'nosniff' &&
         health.headers['X-Frame-Options'] === 'DENY' &&
