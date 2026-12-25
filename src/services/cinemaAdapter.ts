@@ -51,7 +51,7 @@ export function throwIfAborted(signal?: AbortSignal): void {
  * All methods accept an optional AbortSignal to cancel stale requests.
  */
 export interface CinemaDataAdapter {
-  readonly sourceMode: 'illustrative-demo' | 'authorized-live';
+  readonly sourceMode: 'illustrative-demo' | 'authorized-live' | 'unconfigured-proxy';
   readonly disclaimer: string;
 
   getCities(options?: AdapterRequestOptions): Promise<City[]>;
