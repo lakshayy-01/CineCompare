@@ -48,6 +48,10 @@ jobs:
 
       - name: Run TMDB metadata sync CLI tests (mocked; no network)
         run: npm run test:tmdb-sync
+
+      - name: Run TMDB manual review API tests (mocked; no network)
+        run: npm run test:tmdb-review-api
+
       - name: Production build (demo mode)
         run: npm run build
 

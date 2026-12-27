@@ -1,8 +1,10 @@
+import crypto from 'node:crypto';
 import http from 'node:http';
 import { isIP } from 'node:net';
 import { URL } from 'node:url';
 import { createDbPool, resolveDbDataScope } from './db/client.mjs';
 import { createCinemaDbRepository } from './db/repository.mjs';
+import { createTmdbMovieMatchReview } from './providers/tmdb/matching.mjs';
 import {
   createTmdbMetadataConnector,
   TmdbConfigError,
@@ -29,6 +31,17 @@ const ALLOWED_ORIGIN = process.env.CINECOMPARE_ALLOWED_ORIGIN || 'http://localho
 const PROVIDER_NAME = process.env.CINECOMPARE_PROVIDER_NAME || '';
 const MAX_REQUEST_URL_LENGTH = 2048;
 const DEFAULT_TMDB_PREVIEW_CACHE_TTL_MS = 15 * 60 * 1000;
+const MAX_REVIEW_BODY_BYTES = 16 * 1024;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const PROVIDER_NAME_RE = /^[a-z0-9_-]{1,64}$/i;
+const NUMERIC_EXTERNAL_ID_RE = /^\d{1,20}$/;
+const ALLOWED_DECISION_KEYS = new Set([
+  'providerName',
+  'externalId',
+  'decision',
+  'canonicalMovieId',
+  'reviewNote',
+]);
 
 function resolvePositiveInteger(raw, fallback) {
   const value = Number(raw);
@@ -87,11 +100,11 @@ function sendJson(res, statusCode, payload, extraHeaders = {}) {
   res.end(JSON.stringify(payload, null, 2));
 }
 
-function sendOptions(res) {
+function sendOptions(res, allowMethods = 'GET, OPTIONS', allowHeaders = 'Content-Type, Accept') {
   res.writeHead(204, {
     'Access-Control-Allow-Origin': ALLOWED_ORIGIN,
-    'Access-Control-Allow-Methods': 'GET, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, Accept',
+    'Access-Control-Allow-Methods': allowMethods,
+    'Access-Control-Allow-Headers': allowHeaders,
     'Cache-Control': 'no-store',
     'Vary': 'Origin',
     'X-Content-Type-Options': 'nosniff',
@@ -99,6 +112,151 @@ function sendOptions(res) {
     'Referrer-Policy': 'no-referrer',
   });
   res.end();
+}
+
+function timingSafeTokenMatch(expectedToken, providedToken) {
+  if (!expectedToken || !providedToken) return false;
+  const expectedDigest = crypto.createHash('sha256').update(expectedToken, 'utf8').digest();
+  const providedDigest = crypto.createHash('sha256').update(providedToken, 'utf8').digest();
+  return crypto.timingSafeEqual(expectedDigest, providedDigest);
+}
+
+function extractBearerToken(req) {
+  const header = req.headers?.authorization;
+  if (typeof header !== 'string') return null;
+  const match = header.match(/^Bearer\s+(.+)$/);
+  if (!match) return null;
+  const token = match[1].trim();
+  return token ? token : null;
+}
+
+function parseBoundedLimit(raw, defaultValue, maxValue) {
+  if (raw === null || raw === '') return { ok: true, value: defaultValue };
+  if (!/^\d+$/.test(raw)) return { ok: false, value: null };
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > maxValue) {
+    return { ok: false, value: null };
+  }
+  return { ok: true, value: parsed };
+}
+
+class PayloadTooLargeError extends Error {
+  constructor(maxBytes) {
+    super(`Request body must not exceed ${maxBytes} bytes.`);
+    this.name = 'PayloadTooLargeError';
+  }
+}
+
+class InvalidJsonBodyError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'InvalidJsonBodyError';
+  }
+}
+
+function readJsonBody(req, maxBytes = MAX_REVIEW_BODY_BYTES) {
+  return new Promise((resolve, reject) => {
+    let totalBytes = 0;
+    const chunks = [];
+    let settled = false;
+
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+
+    req.on('data', (chunk) => {
+      if (settled) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      totalBytes += buf.length;
+      if (totalBytes > maxBytes) {
+        fail(new PayloadTooLargeError(maxBytes));
+        if (typeof req.destroy === 'function') req.destroy();
+        return;
+      }
+      chunks.push(buf);
+    });
+
+    req.on('end', () => {
+      if (settled) return;
+      settled = true;
+      if (totalBytes === 0) {
+        reject(new InvalidJsonBodyError('Request body must be a JSON object.'));
+        return;
+      }
+      try {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          reject(new InvalidJsonBodyError('Request body must be a JSON object.'));
+          return;
+        }
+        resolve(parsed);
+      } catch {
+        reject(new InvalidJsonBodyError('Request body contains invalid JSON.'));
+      }
+    });
+
+    req.on('error', () => {
+      fail(new InvalidJsonBodyError('Unable to read request body.'));
+    });
+  });
+}
+
+function validateDecisionPayload(body) {
+  for (const key of Object.keys(body)) {
+    if (!ALLOWED_DECISION_KEYS.has(key)) {
+      return { ok: false, message: `Unexpected field "${key}" in decision payload.` };
+    }
+  }
+
+  const providerNameRaw = body.providerName === undefined ? 'tmdb' : body.providerName;
+  if (typeof providerNameRaw !== 'string' || !PROVIDER_NAME_RE.test(providerNameRaw.trim())) {
+    return { ok: false, message: 'providerName must be an alphanumeric identifier (1-64 chars).' };
+  }
+  const providerName = providerNameRaw.trim();
+
+  if (typeof body.externalId !== 'string' || !NUMERIC_EXTERNAL_ID_RE.test(body.externalId)) {
+    return { ok: false, message: 'externalId must be a numeric provider ID string.' };
+  }
+
+  if (body.decision !== 'approve' && body.decision !== 'reject') {
+    return { ok: false, message: 'decision must be "approve" or "reject".' };
+  }
+
+  const canonicalRaw = body.canonicalMovieId === undefined ? null : body.canonicalMovieId;
+  if (body.decision === 'approve') {
+    if (typeof canonicalRaw !== 'string' || !UUID_RE.test(canonicalRaw.trim())) {
+      return {
+        ok: false,
+        message: 'canonicalMovieId must be a valid UUID when decision is "approve".',
+      };
+    }
+  } else if (canonicalRaw !== null) {
+    return {
+      ok: false,
+      message: 'canonicalMovieId must be null when decision is "reject".',
+    };
+  }
+
+  const reviewNoteRaw = body.reviewNote === undefined ? null : body.reviewNote;
+  if (reviewNoteRaw !== null && (typeof reviewNoteRaw !== 'string' || reviewNoteRaw.length > 500)) {
+    return {
+      ok: false,
+      message: 'reviewNote must be null or a string up to 500 characters.',
+    };
+  }
+
+  return {
+    ok: true,
+    value: {
+      providerName,
+      externalId: body.externalId,
+      decision: body.decision,
+      canonicalMovieId: body.decision === 'approve' ? canonicalRaw.trim() : null,
+      reviewNote: reviewNoteRaw,
+    },
+  };
 }
 
 function unconfiguredPayload(endpoint, query) {
@@ -141,11 +299,19 @@ function isValidIsoDate(val) {
 export function createProxyServer(options = {}) {
   let pool = null;
   let repository = options.repository ?? null;
+  let matchingService = options.matchingService ?? null;
   let dbInitError = null;
   let dbScope = null;
+  const reviewAdminToken = (
+    options.reviewAdminToken ?? process.env.CINECOMPARE_REVIEW_ADMIN_TOKEN ?? ''
+  ).trim();
   const rateLimitMax = resolvePositiveInteger(
     options.rateLimitMax ?? process.env.CINECOMPARE_RATE_LIMIT_MAX,
     120
+  );
+  const reviewRateLimitMax = resolvePositiveInteger(
+    options.reviewRateLimitMax ?? process.env.CINECOMPARE_REVIEW_RATE_LIMIT_MAX,
+    30
   );
   const rateLimitWindowMs = resolvePositiveInteger(
     options.rateLimitWindowMs ?? process.env.CINECOMPARE_RATE_LIMIT_WINDOW_MS,
@@ -155,33 +321,42 @@ export function createProxyServer(options = {}) {
     options.trustedProxyIps ?? process.env.CINECOMPARE_TRUSTED_PROXY_IPS
   );
   const rateLimitBuckets = new Map();
+  const reviewRateLimitBuckets = new Map();
 
-  function consumeRateLimit(req, now = Date.now()) {
+  function consumeBucket(buckets, maxRequests, req, now = Date.now()) {
     // Forwarded client IPs are accepted only when the direct peer is allowlisted.
     const key = resolveClientIp(req, trustedProxyIps);
-    let bucket = rateLimitBuckets.get(key);
+    let bucket = buckets.get(key);
     if (!bucket || now >= bucket.resetAt) {
       bucket = { count: 0, resetAt: now + rateLimitWindowMs };
-      rateLimitBuckets.set(key, bucket);
+      buckets.set(key, bucket);
     }
     bucket.count += 1;
 
     // Bound memory use if the service receives many distinct peer addresses.
-    if (rateLimitBuckets.size > 10_000) {
-      for (const [address, entry] of rateLimitBuckets) {
-        if (now >= entry.resetAt) rateLimitBuckets.delete(address);
+    if (buckets.size > 10_000) {
+      for (const [address, entry] of buckets) {
+        if (now >= entry.resetAt) buckets.delete(address);
       }
-      if (rateLimitBuckets.size > 10_000) {
-        const oldestKey = rateLimitBuckets.keys().next().value;
-        if (oldestKey !== undefined && oldestKey !== key) rateLimitBuckets.delete(oldestKey);
+      if (buckets.size > 10_000) {
+        const oldestKey = buckets.keys().next().value;
+        if (oldestKey !== undefined && oldestKey !== key) buckets.delete(oldestKey);
       }
     }
 
     return {
-      allowed: bucket.count <= rateLimitMax,
-      remaining: Math.max(0, rateLimitMax - bucket.count),
+      allowed: bucket.count <= maxRequests,
+      remaining: Math.max(0, maxRequests - bucket.count),
       retryAfterSeconds: Math.max(1, Math.ceil((bucket.resetAt - now) / 1000)),
     };
+  }
+
+  function consumeRateLimit(req, now = Date.now()) {
+    return consumeBucket(rateLimitBuckets, rateLimitMax, req, now);
+  }
+
+  function consumeReviewRateLimit(req, now = Date.now()) {
+    return consumeBucket(reviewRateLimitBuckets, reviewRateLimitMax, req, now);
   }
 
   const tmdbConnector = options.tmdbConnector ?? createTmdbMetadataConnector();
@@ -197,6 +372,9 @@ export function createProxyServer(options = {}) {
       dbScope = resolveDbDataScope(options.dataSource);
       pool = createDbPool();
       repository = createCinemaDbRepository(pool, { dataSource: dbScope });
+      if (!matchingService) {
+        matchingService = createTmdbMovieMatchReview({ pool });
+      }
     } catch (err) {
       dbInitError = err instanceof Error ? err.message : 'Database initialization error.';
     }
@@ -219,10 +397,21 @@ export function createProxyServer(options = {}) {
         return;
       }
 
+      const parsedUrl = new URL(req.url, `http://127.0.0.1:${PORT}`);
+      const pathname = parsedUrl.pathname;
+      const q = parsedUrl.searchParams;
+      const isReviewRoute = pathname.startsWith('/api/review/tmdb/');
+
       // CORS preflight is not an application data request. It still receives
       // the same baseline security headers and can be rate-limited at the edge.
       if (req.method === 'OPTIONS') {
-        sendOptions(res);
+        if (pathname === '/api/review/tmdb/decision') {
+          sendOptions(res, 'POST, OPTIONS', 'Content-Type, Accept, Authorization');
+        } else if (isReviewRoute) {
+          sendOptions(res, 'GET, OPTIONS', 'Content-Type, Accept, Authorization');
+        } else {
+          sendOptions(res);
+        }
         return;
       }
 
@@ -244,6 +433,317 @@ export function createProxyServer(options = {}) {
         return;
       }
 
+      // Internal prototype manual review API (strictly fail-closed, never alters movies/showtimes).
+      if (isReviewRoute) {
+        const reviewHeaders = {
+          'Access-Control-Allow-Headers': 'Content-Type, Accept, Authorization',
+        };
+        const reviewRate = consumeReviewRateLimit(req);
+        if (!reviewRate.allowed) {
+          sendJson(
+            res,
+            429,
+            {
+              error: 'RATE_LIMITED',
+              message: 'Too many review API requests. Please retry after the indicated delay.',
+            },
+            {
+              ...reviewHeaders,
+              'Retry-After': String(reviewRate.retryAfterSeconds),
+              'X-RateLimit-Limit': String(reviewRateLimitMax),
+              'X-RateLimit-Remaining': '0',
+            }
+          );
+          return;
+        }
+
+        const isDecisionRoute = pathname === '/api/review/tmdb/decision';
+        const isPendingRoute = pathname === '/api/review/tmdb/pending';
+        const isCanonicalRoute = pathname === '/api/review/tmdb/canonical-movies';
+        const isHistoryRoute = pathname === '/api/review/tmdb/history';
+
+        if (!isDecisionRoute && !isPendingRoute && !isCanonicalRoute && !isHistoryRoute) {
+          sendJson(
+            res,
+            404,
+            { error: 'NOT_FOUND', path: pathname, message: 'Unknown review API endpoint.' },
+            reviewHeaders
+          );
+          return;
+        }
+
+        if (isDecisionRoute && req.method !== 'POST') {
+          sendJson(
+            res,
+            405,
+            { error: 'METHOD_NOT_ALLOWED', message: 'Review decision endpoint supports POST only.' },
+            { ...reviewHeaders, Allow: 'POST, OPTIONS', 'Access-Control-Allow-Methods': 'POST, OPTIONS' }
+          );
+          return;
+        }
+
+        if (!isDecisionRoute && req.method !== 'GET') {
+          sendJson(
+            res,
+            405,
+            { error: 'METHOD_NOT_ALLOWED', message: 'Read-only review endpoint supports GET only.' },
+            { ...reviewHeaders, Allow: 'GET, OPTIONS' }
+          );
+          return;
+        }
+
+        if (!reviewAdminToken) {
+          sendJson(
+            res,
+            501,
+            {
+              error: 'REVIEW_API_DISABLED',
+              message:
+                'Manual review API is disabled: CINECOMPARE_REVIEW_ADMIN_TOKEN is not configured server-side.',
+            },
+            reviewHeaders
+          );
+          return;
+        }
+
+        const providedToken = extractBearerToken(req);
+        if (!timingSafeTokenMatch(reviewAdminToken, providedToken)) {
+          sendJson(
+            res,
+            401,
+            {
+              error: 'UNAUTHORIZED',
+              message: 'Valid Bearer reviewer token is required.',
+            },
+            { ...reviewHeaders, 'WWW-Authenticate': 'Bearer' }
+          );
+          return;
+        }
+
+        if (!matchingService) {
+          sendJson(
+            res,
+            501,
+            {
+              error: 'REVIEW_DATABASE_NOT_CONFIGURED',
+              message: 'DATABASE_URL is not configured for manual movie match reviews.',
+            },
+            reviewHeaders
+          );
+          return;
+        }
+
+        try {
+          if (isPendingRoute) {
+            const limitRes = parseBoundedLimit(q.get('limit'), 50, 100);
+            if (!limitRes.ok) {
+              sendJson(
+                res,
+                400,
+                { error: 'INVALID_LIMIT', message: 'limit must be an integer between 1 and 100.' },
+                reviewHeaders
+              );
+              return;
+            }
+            const items = await matchingService.listPending({ limit: limitRes.value });
+            sendJson(
+              res,
+              200,
+              {
+                items,
+                targetTable: 'provider_movie_match_reviews',
+                requiresManualReview: true,
+                isDemo: false,
+              },
+              reviewHeaders
+            );
+            return;
+          }
+
+          if (isCanonicalRoute) {
+            const limitRes = parseBoundedLimit(q.get('limit'), 25, 50);
+            if (!limitRes.ok) {
+              sendJson(
+                res,
+                400,
+                { error: 'INVALID_LIMIT', message: 'limit must be an integer between 1 and 50.' },
+                reviewHeaders
+              );
+              return;
+            }
+            const queryText = (q.get('q') ?? '').trim();
+            if (queryText.length > 100) {
+              sendJson(
+                res,
+                400,
+                { error: 'INVALID_QUERY', message: 'q must be at most 100 characters.' },
+                reviewHeaders
+              );
+              return;
+            }
+            const items = await matchingService.listCanonicalProviderMovies({
+              query: queryText,
+              limit: limitRes.value,
+            });
+            sendJson(
+              res,
+              200,
+              {
+                items,
+                dataSource: 'provider',
+                isDemo: false,
+              },
+              reviewHeaders
+            );
+            return;
+          }
+
+          if (isHistoryRoute) {
+            const limitRes = parseBoundedLimit(q.get('limit'), 50, 100);
+            if (!limitRes.ok) {
+              sendJson(
+                res,
+                400,
+                { error: 'INVALID_LIMIT', message: 'limit must be an integer between 1 and 100.' },
+                reviewHeaders
+              );
+              return;
+            }
+            const status = q.get('status') || 'all';
+            if (!['all', 'approved', 'rejected'].includes(status)) {
+              sendJson(
+                res,
+                400,
+                { error: 'INVALID_STATUS', message: 'status must be all, approved, or rejected.' },
+                reviewHeaders
+              );
+              return;
+            }
+            const items = await matchingService.listReviews({ status, limit: limitRes.value });
+            sendJson(
+              res,
+              200,
+              {
+                items,
+                status,
+                targetTable: 'provider_movie_match_reviews',
+                isDemo: false,
+              },
+              reviewHeaders
+            );
+            return;
+          }
+
+          // POST /api/review/tmdb/decision
+          const decisionHeaders = {
+            ...reviewHeaders,
+            'Access-Control-Allow-Methods': 'POST, OPTIONS',
+          };
+          const contentType = String(req.headers?.['content-type'] ?? '').trim().toLowerCase();
+          if (!/^application\/json(?:\s*;|$)/.test(contentType)) {
+            sendJson(
+              res,
+              415,
+              {
+                error: 'UNSUPPORTED_MEDIA_TYPE',
+                message: 'Content-Type must be application/json.',
+              },
+              decisionHeaders
+            );
+            return;
+          }
+
+          const rawBody = await readJsonBody(req, MAX_REVIEW_BODY_BYTES);
+          const validated = validateDecisionPayload(rawBody);
+          if (!validated.ok) {
+            sendJson(
+              res,
+              400,
+              { error: 'INVALID_REQUEST', message: validated.message },
+              decisionHeaders
+            );
+            return;
+          }
+
+          const saved = await matchingService.reviewMovie(validated.value);
+          sendJson(
+            res,
+            200,
+            {
+              review: saved,
+              targetTable: 'provider_movie_match_reviews',
+              mutatesCanonicalMovies: false,
+              isDemo: false,
+            },
+            decisionHeaders
+          );
+          return;
+        } catch (err) {
+          if (err instanceof PayloadTooLargeError) {
+            sendJson(
+              res,
+              413,
+              { error: 'PAYLOAD_TOO_LARGE', message: err.message },
+              { ...reviewHeaders, 'Access-Control-Allow-Methods': 'POST, OPTIONS' }
+            );
+            return;
+          }
+          if (err instanceof InvalidJsonBodyError) {
+            sendJson(
+              res,
+              400,
+              { error: 'INVALID_JSON', message: err.message },
+              { ...reviewHeaders, 'Access-Control-Allow-Methods': 'POST, OPTIONS' }
+            );
+            return;
+          }
+          if (err?.message === 'Provider movie metadata was not found.') {
+            sendJson(
+              res,
+              404,
+              { error: 'METADATA_NOT_FOUND', message: 'Provider movie metadata was not found.' },
+              { ...reviewHeaders, 'Access-Control-Allow-Methods': 'POST, OPTIONS' }
+            );
+            return;
+          }
+          if (err?.message === 'Canonical target must be an existing provider-sourced movie.') {
+            sendJson(
+              res,
+              422,
+              {
+                error: 'INVALID_CANONICAL_TARGET',
+                message: 'Canonical target must be an existing provider-sourced movie.',
+              },
+              { ...reviewHeaders, 'Access-Control-Allow-Methods': 'POST, OPTIONS' }
+            );
+            return;
+          }
+          if (err instanceof TypeError || err instanceof RangeError) {
+            sendJson(
+              res,
+              400,
+              {
+                error: 'INVALID_REQUEST',
+                message: sanitizeErrorMessage(err.message),
+              },
+              reviewHeaders
+            );
+            return;
+          }
+          sendJson(
+            res,
+            500,
+            {
+              error: 'INTERNAL_SERVER_ERROR',
+              message: 'Review request failed.',
+              timestamp: new Date().toISOString(),
+            },
+            reviewHeaders
+          );
+          return;
+        }
+      }
+
       if (req.method !== 'GET') {
         sendJson(res, 405, {
           error: 'METHOD_NOT_ALLOWED',
@@ -251,10 +751,6 @@ export function createProxyServer(options = {}) {
         });
         return;
       }
-
-      const url = new URL(req.url, `http://127.0.0.1:${PORT}`);
-      const pathname = url.pathname;
-      const q = url.searchParams;
 
       if (pathname === '/api/health') {
         const dbConfigured = Boolean(repository);
@@ -281,6 +777,7 @@ export function createProxyServer(options = {}) {
           databaseError: dbInitError ? 'Database initialization failed.' : null,
           freshness,
           tmdbPreviewConfigured: Boolean(tmdbConnector?.isConfigured?.()?.configured),
+          reviewApiConfigured: Boolean(reviewAdminToken && matchingService),
           timestamp: new Date().toISOString(),
         });
         return;
