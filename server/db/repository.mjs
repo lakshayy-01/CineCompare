@@ -97,8 +97,11 @@ function mapMovieRow(row, availableCityKeys, lowestPriceInfo, staleAfterMinutes)
     languages: row.languages ?? [],
     primaryLanguage: row.primary_language,
     rating: row.rating !== null ? Number(row.rating) : null,
-    certification: row.certification,
-    durationMinutes: Number(row.duration_minutes),
+    certification: row.certification ?? null,
+    durationMinutes:
+      row.duration_minutes !== null && row.duration_minutes !== undefined
+        ? Number(row.duration_minutes)
+        : null,
     releaseYear: Number(releaseIso.slice(0, 4)),
     releaseDate: releaseIso,
     releaseDateLabel: formatReleaseDateLabel(releaseIso),
@@ -124,6 +127,8 @@ function mapMovieRow(row, availableCityKeys, lowestPriceInfo, staleAfterMinutes)
         isDemo: row.is_demo,
         providerName: row.provider_name,
         fetchedAt: row.last_synced_at ?? row.updated_at,
+        attributionText: row.attribution_text,
+        attributionUrl: row.attribution_url,
       },
       staleAfterMinutes
     ),
@@ -163,6 +168,8 @@ function mapCinemaRow(row, originCoords, originLabel, localityFilter, startingTo
         isDemo: row.is_demo,
         providerName: row.provider_name,
         fetchedAt: row.last_synced_at ?? row.updated_at,
+        attributionText: row.attribution_text,
+        attributionUrl: row.attribution_url,
       },
       staleAfterMinutes
     ),
@@ -385,9 +392,12 @@ export function createCinemaDbRepository(pool, options = {}) {
     async getMovies(options = {}) {
       const [moviesRes, availMap, lowestMap] = await Promise.all([
         pool.query(
-          `SELECT * FROM movies
-           WHERE data_source = $1
-           ORDER BY is_featured DESC, release_date DESC, title ASC`,
+          `SELECT m.*, pr.attribution_text, pr.attribution_url
+           FROM movies m
+           LEFT JOIN provider_registry pr
+             ON pr.provider_name = m.provider_name AND pr.data_source = m.data_source
+           WHERE m.data_source = $1
+           ORDER BY m.is_featured DESC, m.release_date DESC, m.title ASC`,
           [dataSource]
         ),
         getAvailabilityMap(),
@@ -406,8 +416,11 @@ export function createCinemaDbRepository(pool, options = {}) {
 
     async getMovieBySlug(slug, options = {}) {
       const res = await pool.query(
-        `SELECT * FROM movies
-         WHERE slug = $1 AND data_source = $2
+        `SELECT m.*, pr.attribution_text, pr.attribution_url
+         FROM movies m
+         LEFT JOIN provider_registry pr
+           ON pr.provider_name = m.provider_name AND pr.data_source = m.data_source
+         WHERE m.slug = $1 AND m.data_source = $2
          LIMIT 1`,
         [slug, dataSource]
       );

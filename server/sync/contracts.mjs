@@ -19,6 +19,23 @@ export const AVAILABILITY_VALUES = new Set(['available', 'filling_fast', 'limite
 export const DATA_SOURCES = new Set(['demo', 'provider']);
 
 /**
+ * Exact, verified Indian CBFC certification labels allowed verbatim across
+ * connectors, metadata stores, and PostgreSQL Migration 004.
+ * No label is normalized or treated as equivalent to another
+ * (e.g. 'U/A' !== 'UA' !== 'UA 13+'). Anything outside stays null.
+ */
+export const VERIFIED_IN_CBFC_LABELS = new Set([
+  'U',
+  'UA',
+  'U/A',
+  'UA 7+',
+  'UA 13+',
+  'UA 16+',
+  'A',
+  'S',
+]);
+
+/**
  * Validates that an authorized partner booking/redirect URL uses strict HTTPS.
  * Returns null for empty, malformed, or non-HTTPS URLs (e.g. javascript:, http:).
  */
@@ -101,6 +118,51 @@ export function validateConnector(connector) {
   }
   if (connector.capabilities.hasShowtimes && !connector.fetchSnapshot) {
     throw new Error('Showtime connectors must expose fetchSnapshot().');
+  }
+  return true;
+}
+
+/**
+ * Validates a server-side metadata-only provider connector contract.
+ * Metadata connectors must never claim showtime or pricing capabilities.
+ */
+export function validateMetadataConnector(connector) {
+  if (!connector || typeof connector !== 'object') {
+    throw new Error('Metadata connector must be an object.');
+  }
+  if (typeof connector.providerName !== 'string' || !connector.providerName.trim()) {
+    throw new Error('Metadata connector requires a non-empty providerName.');
+  }
+  if (connector.dataSource !== 'provider') {
+    throw new Error(
+      `Metadata connector "${connector.providerName}" must use dataSource="provider" (got "${connector.dataSource}").`
+    );
+  }
+  if (typeof connector.displayName !== 'string' || !connector.displayName.trim()) {
+    throw new Error(`Metadata connector "${connector.providerName}" requires a displayName.`);
+  }
+  if (!connector.capabilities || connector.capabilities.hasMetadata !== true) {
+    throw new Error(`Metadata connector "${connector.providerName}" must declare capabilities.hasMetadata=true.`);
+  }
+  if (connector.capabilities.hasShowtimes === true) {
+    throw new Error(
+      `Metadata connector "${connector.providerName}" must not claim hasShowtimes=true.`
+    );
+  }
+  if (typeof connector.fetchMovieCatalog !== 'function') {
+    throw new Error(
+      `Metadata connector "${connector.providerName}" must implement fetchMovieCatalog({ signal }).`
+    );
+  }
+  if (typeof connector.attributionText !== 'string' || !connector.attributionText.trim()) {
+    throw new Error(`Metadata connector "${connector.providerName}" requires attributionText.`);
+  }
+  if (connector.attributionUrl !== undefined && connector.attributionUrl !== null) {
+    if (!sanitizeBookingUrl(connector.attributionUrl)) {
+      throw new Error(
+        `Metadata connector "${connector.providerName}" attributionUrl must use HTTPS.`
+      );
+    }
   }
   return true;
 }

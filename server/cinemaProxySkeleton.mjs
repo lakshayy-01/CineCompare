@@ -3,6 +3,12 @@ import { isIP } from 'node:net';
 import { URL } from 'node:url';
 import { createDbPool, resolveDbDataScope } from './db/client.mjs';
 import { createCinemaDbRepository } from './db/repository.mjs';
+import {
+  createTmdbMetadataConnector,
+  TmdbConfigError,
+  TmdbRequestError,
+} from './sync/connectors/tmdbConnector.mjs';
+import { sanitizeErrorMessage } from './sync/contracts.mjs';
 
 /**
  * CineCompare Backend Proxy Skeleton (Node.js HTTP server).
@@ -22,6 +28,7 @@ const PORT = Number(process.env.CINECOMPARE_PROXY_PORT || 8787);
 const ALLOWED_ORIGIN = process.env.CINECOMPARE_ALLOWED_ORIGIN || 'http://localhost:5173';
 const PROVIDER_NAME = process.env.CINECOMPARE_PROVIDER_NAME || '';
 const MAX_REQUEST_URL_LENGTH = 2048;
+const DEFAULT_TMDB_PREVIEW_CACHE_TTL_MS = 15 * 60 * 1000;
 
 function resolvePositiveInteger(raw, fallback) {
   const value = Number(raw);
@@ -177,6 +184,14 @@ export function createProxyServer(options = {}) {
     };
   }
 
+  const tmdbConnector = options.tmdbConnector ?? createTmdbMetadataConnector();
+  const tmdbCacheTtlMs =
+    Number.isFinite(options.tmdbCacheTtlMs) && options.tmdbCacheTtlMs >= 0
+      ? Math.round(options.tmdbCacheTtlMs)
+      : DEFAULT_TMDB_PREVIEW_CACHE_TTL_MS;
+  const nowFn = typeof options.nowFn === 'function' ? options.nowFn : () => Date.now();
+  let tmdbPreviewCache = null; // { catalog, fetchedAtMs }
+
   if (!repository && options.autoConnectDb !== false && process.env.DATABASE_URL?.trim()) {
     try {
       dbScope = resolveDbDataScope(options.dataSource);
@@ -265,9 +280,114 @@ export function createProxyServer(options = {}) {
           // Avoid exposing infrastructure hostnames or raw initialization errors publicly.
           databaseError: dbInitError ? 'Database initialization failed.' : null,
           freshness,
+          tmdbPreviewConfigured: Boolean(tmdbConnector?.isConfigured?.()?.configured),
           timestamp: new Date().toISOString(),
         });
         return;
+      }
+
+      // Optional server-only TMDB metadata preview route (no PostgreSQL required).
+      // Strictly metadata only — never returns showtimes, ticket prices, or seat data,
+      // never falls back to demo data, and never presents a failed refresh as fresh data.
+      if (pathname === '/api/preview/tmdb/movies') {
+        const cfg = tmdbConnector.isConfigured();
+        if (!cfg.configured) {
+          sendJson(res, 501, {
+            error: cfg.code,
+            message: cfg.message,
+            isDemo: false,
+            isStale: true,
+            fetchedAt: null,
+            timestamp: new Date(nowFn()).toISOString(),
+          });
+          return;
+        }
+
+        const nowMs = nowFn();
+        const isCacheFresh =
+          tmdbPreviewCache !== null && nowMs - tmdbPreviewCache.fetchedAtMs < tmdbCacheTtlMs;
+
+        if (isCacheFresh) {
+          const catalog = tmdbPreviewCache.catalog;
+          sendJson(res, 200, {
+            ...catalog,
+            sourceMeta: {
+              isDemo: false,
+              providerName: catalog.providerName,
+              fetchedAt: catalog.fetchedAt,
+              isStale: false,
+              attributionText: catalog.attributionText,
+              attributionUrl: catalog.attributionUrl,
+              pricingCompleteness: 'none',
+            },
+            cache: {
+              hit: true,
+              ttlMs: tmdbCacheTtlMs,
+              isStale: false,
+            },
+          });
+          return;
+        }
+
+        try {
+          const catalog = await tmdbConnector.fetchMovieCatalog();
+          const fetchedAt = catalog.fetchedAt ?? new Date(nowFn()).toISOString();
+          tmdbPreviewCache = {
+            catalog: { ...catalog, fetchedAt },
+            fetchedAtMs: nowFn(),
+          };
+          sendJson(res, 200, {
+            ...tmdbPreviewCache.catalog,
+            sourceMeta: {
+              isDemo: false,
+              providerName: catalog.providerName,
+              fetchedAt,
+              isStale: false,
+              attributionText: catalog.attributionText,
+              attributionUrl: catalog.attributionUrl,
+              pricingCompleteness: 'none',
+            },
+            cache: {
+              hit: false,
+              ttlMs: tmdbCacheTtlMs,
+              isStale: false,
+            },
+          });
+          return;
+        } catch (err) {
+          if (err instanceof TmdbConfigError) {
+            sendJson(res, 501, {
+              error: err.code,
+              message: sanitizeErrorMessage(err.message),
+              isDemo: false,
+              isStale: true,
+              fetchedAt: tmdbPreviewCache?.catalog?.fetchedAt ?? null,
+              timestamp: new Date(nowFn()).toISOString(),
+            });
+            return;
+          }
+          const isTimeout = err instanceof TmdbRequestError && err.code === 'ETIMEDOUT';
+          const isRateLimit = err instanceof TmdbRequestError && err.status === 429;
+          const isUnauthorized = err instanceof TmdbRequestError && err.code === 'UNAUTHORIZED';
+          const httpStatus = isTimeout
+            ? 504
+            : isRateLimit
+              ? 429
+              : isUnauthorized
+                ? 502
+                : 503;
+
+          // Never return a failed refresh as a fresh HTTP 200 success payload.
+          sendJson(res, httpStatus, {
+            error: err instanceof TmdbRequestError ? err.code : 'TMDB_PREVIEW_UNAVAILABLE',
+            message: sanitizeErrorMessage(err?.message ?? 'TMDB preview request failed.'),
+            isDemo: false,
+            isStale: true,
+            fetchedAt: tmdbPreviewCache?.catalog?.fetchedAt ?? null,
+            timestamp: new Date(nowFn()).toISOString(),
+          });
+          return;
+        }
       }
 
       const supportedRoutes = [

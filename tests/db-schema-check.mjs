@@ -34,13 +34,40 @@ function callProxy(proxy, method, urlPath) {
 
 async function runStaticChecks(results, errors) {
   const migrations = loadMigrations();
-  assert(migrations.length >= 3, `Expected >=3 SQL migrations (001, 002, 003), found ${migrations.length}`, errors);
+  const migrationPrefixes = migrations.map((m) => m.version.split('_')[0]);
+  const uniquePrefixes = new Set(migrationPrefixes);
+  assert(
+    migrations.length >= 6,
+    `Expected >=6 SQL migrations (001..006), found ${migrations.length}`,
+    errors
+  );
+  assert(
+    uniquePrefixes.size === migrationPrefixes.length,
+    `Duplicate numeric migration prefixes detected: ${migrationPrefixes.join(', ')}`,
+    errors
+  );
   const schemaSql = fs.readFileSync(
     path.join(projectRoot, 'server/db/migrations/001_initial_schema.sql'),
     'utf8'
   );
   const mig003Sql = fs.readFileSync(
     path.join(projectRoot, 'server/db/migrations/003_provider_readiness.sql'),
+    'utf8'
+  );
+  const mig004MetaSql = fs.readFileSync(
+    path.join(projectRoot, 'server/db/migrations/004_provider_movie_metadata.sql'),
+    'utf8'
+  );
+  const mig005ReviewSql = fs.readFileSync(
+    path.join(projectRoot, 'server/db/migrations/005_provider_movie_match_reviews.sql'),
+    'utf8'
+  );
+  const mig006Sql = fs.readFileSync(
+    path.join(projectRoot, 'server/db/migrations/006_provider_metadata_nullability.sql'),
+    'utf8'
+  );
+  const repoSource = fs.readFileSync(
+    path.join(projectRoot, 'server/db/repository.mjs'),
     'utf8'
   );
 
@@ -114,6 +141,39 @@ async function runStaticChecks(results, errors) {
     errors
   );
   results.push({ label: 'DB Migration 003 Static', detail: 'provider_registry, multi-provider keys, nullable base_only/none CHECK, HTTPS booking_url, demo full-pricing invariant' });
+
+  // Verify Migrations 004 (isolated metadata) & 005 (manual review) from origin/main
+  assert(
+    mig004MetaSql.includes('CREATE TABLE IF NOT EXISTS provider_movie_metadata') &&
+      mig005ReviewSql.includes('CREATE TABLE IF NOT EXISTS provider_movie_match_reviews') &&
+      mig005ReviewSql.includes("canonical_movie_data_source = 'provider'") &&
+      !forbidden.test(mig004MetaSql) &&
+      !forbidden.test(mig005ReviewSql),
+    'Migrations 004/005 missing isolated provider metadata or manual review constraints',
+    errors
+  );
+  results.push({ label: 'DB Migrations 004/005 Static', detail: 'Isolated provider_movie_metadata + manual provider_movie_match_reviews (provider-only canonical targets)' });
+
+  // Verify Migration 006 provider metadata nullability & exact 8-label CBFC allowlist
+  const requiredCbfcLabels = ["'U'", "'UA'", "'U/A'", "'UA 7+'", "'UA 13+'", "'UA 16+'", "'A'", "'S'"];
+  assert(
+    mig006Sql.includes('movies_certification_chk') &&
+      mig006Sql.includes('movies_demo_requires_runtime_cert_chk') &&
+      mig006Sql.includes('ALTER COLUMN duration_minutes DROP NOT NULL') &&
+      mig006Sql.includes('ALTER COLUMN certification DROP NOT NULL') &&
+      requiredCbfcLabels.every((lbl) => mig006Sql.includes(lbl)) &&
+      mig006Sql.includes("data_source <> 'demo'") &&
+      !forbidden.test(mig006Sql),
+    'Migration 006 missing nullable provider metadata rules, exact 8-label CBFC allowlist, or demo NOT NULL guard',
+    errors
+  );
+  assert(
+    repoSource.includes('row.duration_minutes !== null && row.duration_minutes !== undefined') &&
+      repoSource.includes('LEFT JOIN provider_registry'),
+    'repository.mjs must preserve NULL duration_minutes and join provider_registry for attribution',
+    errors
+  );
+  results.push({ label: 'DB Migration 006 Static', detail: 'Exact 8-label CBFC CHECK, nullable provider runtime/cert, demo NOT NULL guard, repository NULL safety & attribution JOIN' });
 
   // Verify client guards & SSL policy (no DB creds required)
   assert(resolveDbDataScope('demo') === 'demo' && resolveDbDataScope('provider') === 'provider', 'Scope parser failed', errors);
@@ -451,6 +511,66 @@ async function runLivePostgresTests(results, errors) {
       rejectedDemoIncomplete = true;
     }
     assert(rejectedDemoIncomplete, 'Demo rows must enforce pricing_completeness=full', errors);
+
+    // Confirm Migration 006 is idempotent (re-running skips 006)
+    const rerun = await runMigrations(pool);
+    assert(
+      !rerun.applied?.includes('006_provider_metadata_nullability.sql'),
+      'Migration 006 must only apply once and be skipped on subsequent runMigrations()',
+      errors
+    );
+
+    // Confirm Migration 006 allows NULL duration_minutes & certification for provider rows
+    await pool.query(
+      `INSERT INTO movies (
+         movie_key, slug, title, primary_language, certification, duration_minutes,
+         release_date, release_status, data_source, is_demo, provider_name
+       )
+       VALUES ('tmdb-null-meta', 'tmdb-null-meta', 'Provider Null Meta', 'Hindi', NULL, NULL, '2026-12-04', 'now_showing', 'provider', FALSE, 'test-provider')`
+    );
+
+    // Confirm exact Indian CBFC labels ('U/A', 'UA', 'UA 7+', 'S') are accepted verbatim
+    for (const label of ['U', 'UA', 'U/A', 'UA 7+', 'UA 13+', 'UA 16+', 'A', 'S']) {
+      const slug = `tmdb-cert-${label.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`;
+      await pool.query(
+        `INSERT INTO movies (
+           movie_key, slug, title, primary_language, certification, duration_minutes,
+           release_date, release_status, data_source, is_demo, provider_name
+         )
+         VALUES ($1, $1, 'Cert Test', 'Hindi', $2, 120, '2026-12-04', 'now_showing', 'provider', FALSE, 'test-provider')`,
+        [slug, label]
+      );
+    }
+
+    // Confirm unverified certification ('PG-13') is rejected
+    let rejectedPg13 = false;
+    try {
+      await pool.query(
+        `INSERT INTO movies (
+           movie_key, slug, title, primary_language, certification, duration_minutes,
+           release_date, release_status, data_source, is_demo, provider_name
+         )
+         VALUES ('tmdb-bad-cert', 'tmdb-bad-cert', 'Bad Cert', 'English', 'PG-13', 120, '2026-12-04', 'now_showing', 'provider', FALSE, 'test-provider')`
+      );
+    } catch {
+      rejectedPg13 = true;
+    }
+    assert(rejectedPg13, 'Migration 006 CHECK constraint failed to reject PG-13 certification', errors);
+
+    // Confirm demo rows still reject NULL duration_minutes or certification
+    let rejectedDemoNullMeta = false;
+    try {
+      await pool.query(
+        `INSERT INTO movies (
+           movie_key, slug, title, primary_language, certification, duration_minutes,
+           release_date, release_status, data_source, is_demo, provider_name
+         )
+         VALUES ('demo-null-bad', 'demo-null-bad', 'Demo Null Bad', 'Hindi', NULL, NULL, '2026-12-04', 'now_showing', 'demo', TRUE, 'CineCompare Illustrative Demo Dataset')`
+      );
+    } catch {
+      rejectedDemoNullMeta = true;
+    }
+    assert(rejectedDemoNullMeta, 'Demo movies must still reject NULL runtime/certification after Migration 006', errors);
 
     // Clean up test provider rows
     await pool.query(`DELETE FROM showtimes WHERE data_source = 'provider' AND provider_name IN ('test-provider', 'test-provider-a', 'test-provider-b', 'test-provider-c')`);
