@@ -40,9 +40,14 @@ jobs:
       - name: Run provider sync framework tests
         run: npm run test:sync
 
-      - name: Run TMDB provider foundation tests (mocked; no network)
+      - name: Run TMDB metadata connector tests (mocked; no network)
         run: npm run test:tmdb
 
+      - name: Run TMDB metadata preview tests (mocked; no network)
+        run: npm run test:tmdb-preview
+
+      - name: Run TMDB metadata sync CLI tests (mocked; no network)
+        run: npm run test:tmdb-sync
       - name: Production build (demo mode)
         run: npm run build
 
