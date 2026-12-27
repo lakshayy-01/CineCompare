@@ -1,3 +1,7 @@
+function escapeLikePattern(value) {
+  return value.replace(/[\\%_]/g, '\\$&');
+}
+
 /**
  * Human-reviewed TMDB metadata to provider-canonical movie mapping.
  * No title similarity or automatic matching is performed.
@@ -13,8 +17,11 @@ export function createTmdbMovieMatchReview({ pool } = {}) {
     }
     const result = await pool.query(
       `SELECT metadata.provider_name, metadata.external_id, metadata.title,
-              metadata.release_date, metadata.original_language,
-              review.review_status, review.review_note
+              metadata.release_date, metadata.original_language, metadata.overview,
+              metadata.genres, metadata.poster_path, metadata.backdrop_path,
+              metadata.attribution_text, metadata.attribution_url, metadata.fetched_at,
+              metadata.raw_format,
+              review.review_status, review.review_note, review.reviewed_at
          FROM provider_movie_metadata AS metadata
          LEFT JOIN provider_movie_match_reviews AS review
            ON review.provider_name = metadata.provider_name
@@ -23,6 +30,94 @@ export function createTmdbMovieMatchReview({ pool } = {}) {
         ORDER BY metadata.fetched_at DESC, metadata.title ASC
         LIMIT $1`,
       [limit]
+    );
+    return result.rows;
+  }
+
+  async function listCanonicalProviderMovies({ query = '', limit = 25 } = {}) {
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 50) {
+      throw new RangeError('limit must be an integer between 1 and 50.');
+    }
+    if (typeof query !== 'string') {
+      throw new TypeError('query must be a string.');
+    }
+    const trimmed = query.trim();
+    if (trimmed.length > 100) {
+      throw new RangeError('query must be at most 100 characters.');
+    }
+
+    // Strictly provider-sourced canonical movies only — demo rows can never appear as match targets.
+    if (trimmed) {
+      const pattern = `%${escapeLikePattern(trimmed)}%`;
+      const result = await pool.query(
+        `SELECT id, movie_key, slug, title, release_date, primary_language,
+                certification, duration_minutes, release_status, provider_name
+           FROM movies
+          WHERE data_source = 'provider'
+            AND is_demo = FALSE
+            AND (
+              title ILIKE $1 ESCAPE '\\'
+              OR slug ILIKE $1 ESCAPE '\\'
+              OR movie_key ILIKE $1 ESCAPE '\\'
+            )
+          ORDER BY release_date DESC NULLS LAST, title ASC
+          LIMIT $2`,
+        [pattern, limit]
+      );
+      return result.rows;
+    }
+
+    const result = await pool.query(
+      `SELECT id, movie_key, slug, title, release_date, primary_language,
+              certification, duration_minutes, release_status, provider_name
+         FROM movies
+        WHERE data_source = 'provider'
+          AND is_demo = FALSE
+        ORDER BY release_date DESC NULLS LAST, title ASC
+        LIMIT $1`,
+      [limit]
+    );
+    return result.rows;
+  }
+
+  async function listReviews({ status = 'all', limit = 50 } = {}) {
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
+      throw new RangeError('limit must be an integer between 1 and 100.');
+    }
+    if (!['all', 'approved', 'rejected'].includes(status)) {
+      throw new TypeError('status must be all, approved, or rejected.');
+    }
+
+    const params = [];
+    let whereClause = '';
+    if (status !== 'all') {
+      params.push(status);
+      whereClause = 'WHERE review.review_status = $1';
+    }
+    params.push(limit);
+
+    const result = await pool.query(
+      `SELECT review.provider_name, review.external_id,
+              review.canonical_movie_id, review.review_status,
+              review.review_note, review.reviewed_at,
+              metadata.title AS metadata_title,
+              metadata.release_date AS metadata_release_date,
+              metadata.original_language AS metadata_original_language,
+              canonical.movie_key AS canonical_movie_key,
+              canonical.slug AS canonical_slug,
+              canonical.title AS canonical_title
+         FROM provider_movie_match_reviews AS review
+         JOIN provider_movie_metadata AS metadata
+           ON metadata.provider_name = review.provider_name
+          AND metadata.external_id = review.external_id
+         LEFT JOIN movies AS canonical
+           ON canonical.id = review.canonical_movie_id
+          AND canonical.data_source = 'provider'
+          AND canonical.is_demo = FALSE
+        ${whereClause}
+        ORDER BY review.reviewed_at DESC, metadata.title ASC
+        LIMIT $${params.length}`,
+      params
     );
     return result.rows;
   }
@@ -70,7 +165,7 @@ export function createTmdbMovieMatchReview({ pool } = {}) {
       if (decision === 'approve') {
         const canonical = await client.query(
           `SELECT id FROM movies
-            WHERE id = $1 AND data_source = 'provider'`,
+            WHERE id = $1 AND data_source = 'provider' AND is_demo = FALSE`,
           [canonicalMovieId]
         );
         if (!canonical.rows.length) {
@@ -104,5 +199,5 @@ export function createTmdbMovieMatchReview({ pool } = {}) {
     }
   }
 
-  return Object.freeze({ listPending, reviewMovie });
+  return Object.freeze({ listPending, listCanonicalProviderMovies, listReviews, reviewMovie });
 }

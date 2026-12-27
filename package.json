@@ -13,6 +13,7 @@
     "test:tmdb": "node tests/tmdb-provider-check.mjs && node tests/tmdb-metadata-sync-check.mjs && node tests/tmdb-movie-matching-check.mjs && node tests/tmdb-connector-check.mjs",
     "test:tmdb-preview": "node tests/tmdb-preview-check.mjs",
     "test:tmdb-sync": "node tests/tmdb-sync-cli-check.mjs",
+    "test:tmdb-review-api": "node tests/tmdb-review-api-check.mjs",
     "preview:tmdb": "node server/sync/previewTmdb.mjs",
     "sync:tmdb": "node server/sync/syncTmdb.mjs",
     "db:migrate": "node server/db/migrate.mjs",
