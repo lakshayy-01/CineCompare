@@ -41,8 +41,12 @@ const SavedPage = lazy(() =>
 const MetadataPreviewPage = lazy(() =>
   import('./pages/MetadataPreviewPage').then((m) => ({ default: m.MetadataPreviewPage }))
 );
+const MetadataReviewPage = lazy(() =>
+  import('./pages/MetadataReviewPage').then((m) => ({ default: m.MetadataReviewPage }))
+);
 
 const ENABLE_METADATA_PREVIEW = import.meta.env?.VITE_ENABLE_METADATA_PREVIEW === 'true';
+const ENABLE_METADATA_REVIEW = import.meta.env?.VITE_ENABLE_METADATA_REVIEW === 'true';
 
 function ScrollManager() {
   const { pathname, hash } = useRouterLocation();
@@ -76,6 +80,9 @@ function AnimatedRoutes() {
             <Route path="/saved" element={<SavedPage />} />
             {ENABLE_METADATA_PREVIEW && (
               <Route path="/metadata-preview" element={<MetadataPreviewPage />} />
+            )}
+            {ENABLE_METADATA_REVIEW && (
+              <Route path="/admin/metadata-review" element={<MetadataReviewPage />} />
             )}
             <Route path="*" element={<HomePage />} />
           </Routes>

@@ -1147,6 +1147,364 @@ async function main() {
     );
     pass('Stage B Metadata Preview', 'Client 200/501/stale-503/502/abort/504, honest labels & flag-gated route');
 
+    // --- STAGE C: Manual Metadata Review Dashboard ---
+    const {
+      fetchPendingReviews,
+      fetchCanonicalProviderMovies,
+      fetchReviewHistory,
+      submitReviewDecision,
+      MetadataReviewApiError,
+    } = await vite.ssrLoadModule('/src/services/metadataReviewClient.ts');
+    const { createTmdbMovieMatchReview } = await import(
+      '../server/providers/tmdb/matching.mjs'
+    );
+
+    const reviewToken = 'stage_c_test_memory_only_token_xyz';
+    const providerMovieUuid = '22222222-3333-4444-8555-666666666666';
+    const demoMovieUuid = '88888888-3333-4444-8555-666666666666';
+    const reviewDbRows = [];
+    const fakeReviewMovies = [
+      {
+        id: providerMovieUuid,
+        movie_key: 'tmdb-901',
+        slug: 'provider-film-901',
+        title: 'Provider Film',
+        release_date: '2026-12-12',
+        primary_language: 'Hindi',
+        certification: 'UA 13+',
+        duration_minutes: 135,
+        release_status: 'now_showing',
+        provider_name: 'tmdb',
+        data_source: 'provider',
+        is_demo: false,
+      },
+      {
+        id: demoMovieUuid,
+        movie_key: 'kaveri-gold',
+        slug: 'kaveri-gold',
+        title: 'Kaveri Gold',
+        data_source: 'demo',
+        is_demo: true,
+      },
+    ];
+    const fakeMetaRows = [
+      {
+        provider_name: 'tmdb',
+        external_id: '901',
+        title: 'Provider Film',
+        release_date: '2026-12-12',
+        original_language: 'hi',
+        overview: 'Verified test overview',
+        genres: [{ id: 18, name: 'Drama' }],
+        poster_path: null,
+        backdrop_path: null,
+        attribution_text: 'This product uses the TMDB API but is not endorsed or certified by TMDB.',
+        attribution_url: 'https://www.themoviedb.org/',
+        fetched_at: '2026-12-28T05:00:00.000Z',
+        raw_format: {},
+        review_status: null,
+        review_note: null,
+        reviewed_at: null,
+      },
+    ];
+    const reviewPool = {
+      async query(sql, params = []) {
+        const text = String(sql);
+        if (/SELECT metadata\.provider_name/i.test(text)) {
+          return { rows: fakeMetaRows };
+        }
+        if (/FROM movies[\s\S]*ILIKE/i.test(text)) {
+          const needle = String(params[0] ?? '').replace(/^%|%$/g, '').toLowerCase();
+          return {
+            rows: fakeReviewMovies.filter(
+              (m) =>
+                m.data_source === 'provider' &&
+                m.is_demo === false &&
+                m.title.toLowerCase().includes(needle)
+            ),
+          };
+        }
+        if (/SELECT id, movie_key, slug, title/i.test(text) && /FROM movies/i.test(text)) {
+          return {
+            rows: fakeReviewMovies.filter((m) => m.data_source === 'provider' && m.is_demo === false),
+          };
+        }
+        if (/FROM provider_movie_match_reviews AS review/i.test(text)) {
+          const statusFilter = text.includes('WHERE review.review_status = $1') ? params[0] : 'all';
+          const items = reviewDbRows.map((r) => ({
+            ...r,
+            metadata_title: 'Provider Film',
+            metadata_release_date: '2026-12-12',
+            metadata_original_language: 'hi',
+            canonical_movie_key: r.canonical_movie_id ? 'tmdb-901' : null,
+            canonical_slug: r.canonical_movie_id ? 'provider-film-901' : null,
+            canonical_title: r.canonical_movie_id ? 'Provider Film' : null,
+          }));
+          return {
+            rows: statusFilter === 'all' ? items : items.filter((i) => i.review_status === statusFilter),
+          };
+        }
+        if (/SELECT provider_name, external_id[\s\S]*FROM provider_movie_metadata/i.test(text)) {
+          return { rows: fakeMetaRows.filter((r) => r.external_id === params[1]) };
+        }
+        if (/SELECT id FROM movies/i.test(text)) {
+          return {
+            rows: fakeReviewMovies.filter(
+              (m) => m.id === params[0] && m.data_source === 'provider' && m.is_demo === false
+            ),
+          };
+        }
+        if (/INSERT INTO provider_movie_match_reviews/i.test(text)) {
+          const row = {
+            provider_name: params[0],
+            external_id: params[1],
+            canonical_movie_id: params[2],
+            review_status: params[3],
+            review_note: params[4],
+            reviewed_at: '2026-12-28T06:00:00.000Z',
+          };
+          reviewDbRows.length = 0;
+          reviewDbRows.push(row);
+          return { rows: [row] };
+        }
+        return { rows: [] };
+      },
+      async connect() {
+        return { query: this.query.bind(this), release() {} };
+      },
+    };
+
+    const reviewProxy = createProxyServer({
+      autoConnectDb: false,
+      reviewAdminToken: reviewToken,
+      matchingService: createTmdbMovieMatchReview({ pool: reviewPool }),
+    });
+    const origFetchReview = globalThis.fetch;
+    globalThis.fetch = async (urlStr, init = {}) => {
+      const parsed = new URL(String(urlStr), 'http://127.0.0.1');
+      const { EventEmitter } = await import('node:events');
+      return new Promise((resolve) => {
+        const req = new EventEmitter();
+        req.method = init.method || 'GET';
+        req.url = parsed.pathname + parsed.search;
+        req.headers = Object.fromEntries(
+          Object.entries(init.headers || {}).map(([k, v]) => [k.toLowerCase(), String(v)])
+        );
+        req.socket = { remoteAddress: '127.0.0.1' };
+        req.destroy = () => {};
+        let code = 200;
+        let hdrs = {};
+        let body = '';
+        const res = {
+          writeHead(c, h = {}) {
+            code = c;
+            hdrs = h;
+          },
+          end(chunk) {
+            if (chunk) body += chunk;
+            resolve(new Response(body, { status: code, headers: hdrs }));
+          },
+        };
+        reviewProxy.emit('request', req, res);
+        queueMicrotask(() => {
+          if (init.body) req.emit('data', Buffer.from(String(init.body), 'utf8'));
+          req.emit('end');
+        });
+      });
+    };
+
+    try {
+      // 1. Auth error (401) & empty token guard without leaking token
+      let emptyTokenRejected = false;
+      try {
+        await fetchPendingReviews({ token: '   ', baseUrl: 'http://127.0.0.1:8787/api' });
+      } catch (e) {
+        emptyTokenRejected = e instanceof MetadataReviewApiError && e.isUnauthorized;
+      }
+      assert(emptyTokenRejected, 'Stage C: empty token must fail with 401', errors);
+
+      let badTokenRejected = false;
+      try {
+        await fetchPendingReviews({
+          token: 'wrong_review_token_abc',
+          baseUrl: 'http://127.0.0.1:8787/api',
+        });
+      } catch (e) {
+        badTokenRejected =
+          e instanceof MetadataReviewApiError &&
+          e.isUnauthorized &&
+          !e.message.includes('wrong_review_token_abc');
+      }
+      assert(badTokenRejected, 'Stage C: wrong token must return redacted 401', errors);
+
+      // 2. Pending & canonical provider-only movie listing
+      const pend = await fetchPendingReviews({
+        token: reviewToken,
+        baseUrl: 'http://127.0.0.1:8787/api',
+      });
+      assert(pend.items.length === 1 && pend.items[0].external_id === '901', 'Stage C: pending fetch failed', errors);
+
+      const canonAll = await fetchCanonicalProviderMovies({
+        token: reviewToken,
+        baseUrl: 'http://127.0.0.1:8787/api',
+      });
+      assert(
+        canonAll.items.length === 1 && canonAll.items[0].id === providerMovieUuid,
+        'Stage C: canonical listing must exclude demo movies',
+        errors
+      );
+
+      // 3. Approve valid match & check history tab filter
+      const approvedRes = await submitReviewDecision({
+        token: reviewToken,
+        baseUrl: 'http://127.0.0.1:8787/api',
+        payload: {
+          externalId: '901',
+          decision: 'approve',
+          canonicalMovieId: providerMovieUuid,
+          reviewNote: 'Verified manually in Stage C test.',
+        },
+      });
+      assert(
+        approvedRes.review.review_status === 'approved' && approvedRes.mutatesCanonicalMovies === false,
+        'Stage C: approve decision failed',
+        errors
+      );
+      const histApproved = await fetchReviewHistory({
+        token: reviewToken,
+        status: 'approved',
+        baseUrl: 'http://127.0.0.1:8787/api',
+      });
+      const histRejectedAfterApprove = await fetchReviewHistory({
+        token: reviewToken,
+        status: 'rejected',
+        baseUrl: 'http://127.0.0.1:8787/api',
+      });
+      assert(
+        histApproved.items.length === 1 && histRejectedAfterApprove.items.length === 0,
+        'Stage C: approved history filter failed',
+        errors
+      );
+
+      // 4. Reject match with note & check history tab filter
+      const rejectedRes = await submitReviewDecision({
+        token: reviewToken,
+        baseUrl: 'http://127.0.0.1:8787/api',
+        payload: {
+          externalId: '901',
+          decision: 'reject',
+          canonicalMovieId: null,
+          reviewNote: 'Different release.',
+        },
+      });
+      assert(rejectedRes.review.review_status === 'rejected', 'Stage C: reject decision failed', errors);
+      const histAll = await fetchReviewHistory({
+        token: reviewToken,
+        status: 'all',
+        baseUrl: 'http://127.0.0.1:8787/api',
+      });
+      assert(
+        histAll.items.length === 1 && histAll.items[0].review_note === 'Different release.',
+        'Stage C: all history fetch after reject failed',
+        errors
+      );
+
+      // 5. Demo canonical UUID rejected by backend (422)
+      let demoApprovedRejected = false;
+      try {
+        await submitReviewDecision({
+          token: reviewToken,
+          baseUrl: 'http://127.0.0.1:8787/api',
+          payload: {
+            externalId: '901',
+            decision: 'approve',
+            canonicalMovieId: demoMovieUuid,
+            reviewNote: null,
+          },
+        });
+      } catch (e) {
+        demoApprovedRejected = e instanceof MetadataReviewApiError && e.status === 422;
+      }
+      assert(demoApprovedRejected, 'Stage C: backend must reject demo UUID with 422', errors);
+
+      // 6. Client-side invalid payload guards
+      const invalidCases = [
+        { externalId: 'bad', decision: 'reject', canonicalMovieId: null, reviewNote: null },
+        { externalId: '901', decision: 'approve', canonicalMovieId: 'not-uuid', reviewNote: null },
+        { externalId: '901', decision: 'reject', canonicalMovieId: providerMovieUuid, reviewNote: null },
+        { externalId: '901', decision: 'reject', canonicalMovieId: null, reviewNote: 'x'.repeat(501) },
+      ];
+      for (const badPayload of invalidCases) {
+        let caught = false;
+        try {
+          await submitReviewDecision({
+            token: reviewToken,
+            baseUrl: 'http://127.0.0.1:8787/api',
+            payload: badPayload,
+          });
+        } catch (e) {
+          caught = e instanceof MetadataReviewApiError && e.status === 400;
+        }
+        assert(caught, `Stage C: invalid payload not rejected: ${JSON.stringify(badPayload)}`, errors);
+      }
+
+      let badQueryRejected = false;
+      try {
+        await fetchCanonicalProviderMovies({
+          token: reviewToken,
+          query: 'a'.repeat(101),
+          baseUrl: 'http://127.0.0.1:8787/api',
+        });
+      } catch (e) {
+        badQueryRejected = e instanceof MetadataReviewApiError && e.status === 400;
+      }
+      assert(badQueryRejected, 'Stage C: query > 100 chars must be rejected', errors);
+
+      // 7. Reject unexpected isDemo=true payload (502)
+      globalThis.fetch = async () =>
+        new Response(JSON.stringify({ isDemo: true, items: [] }), { status: 200 });
+      let badDemoShape = false;
+      try {
+        await fetchPendingReviews({ token: reviewToken, baseUrl: 'http://127.0.0.1:8787/api' });
+      } catch (e) {
+        badDemoShape = e instanceof MetadataReviewApiError && e.status === 502;
+      }
+      assert(badDemoShape, 'Stage C: must reject isDemo=true review response', errors);
+    } finally {
+      globalThis.fetch = origFetchReview;
+    }
+
+    // 8. Static security & feature-flag checks
+    const reviewClientSrc = fs.readFileSync(
+      path.join(projectRoot, 'src/services/metadataReviewClient.ts'),
+      'utf8'
+    );
+    const reviewPageSrc = fs.readFileSync(
+      path.join(projectRoot, 'src/pages/MetadataReviewPage.tsx'),
+      'utf8'
+    );
+    const appSrcStageC = fs.readFileSync(path.join(projectRoot, 'src/App.tsx'), 'utf8');
+    assert(
+      !/localStorage\.|sessionStorage\.|document\.cookie/.test(reviewClientSrc) &&
+        !/localStorage\.|sessionStorage\.|document\.cookie/.test(reviewPageSrc) &&
+        !/CINECOMPARE_REVIEW_ADMIN_TOKEN|TMDB_API_READ_TOKEN|TMDB_READ_ACCESS_TOKEN/.test(
+          reviewClientSrc + reviewPageSrc
+        ),
+      'Stage C: token persistence or server secret detected in review frontend files',
+      errors
+    );
+    assert(
+      appSrcStageC.includes("VITE_ENABLE_METADATA_REVIEW === 'true'") &&
+        appSrcStageC.includes('ENABLE_METADATA_REVIEW &&') &&
+        appSrcStageC.includes('/admin/metadata-review'),
+      'Stage C: /admin/metadata-review route must stay disabled by default behind feature flag',
+      errors
+    );
+    pass(
+      'Stage C Manual Review Dashboard',
+      'Approve/reject/history/401/422/validation/isDemo-guard, zero storage/secrets & flag-gated route'
+    );
+
     console.log('--- CINECOMPARE AUTOMATED TEST REPORT ---');
     for (const r of results) {
       console.log(`PASS  ${r.label}${r.detail ? ` — ${r.detail}` : ''}`);
