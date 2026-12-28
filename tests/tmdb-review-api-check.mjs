@@ -3,15 +3,55 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { AuthError } from '../server/auth/sessionService.mjs';
 import { createProxyServer } from '../server/cinemaProxySkeleton.mjs';
 import { createTmdbMovieMatchReview } from '../server/providers/tmdb/matching.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const projectRoot = path.resolve(__dirname, '..');
 
-const TEST_ADMIN_TOKEN = 'internal_prototype_review_token_1234567890';
+const REVIEWER_SESSION_TOKEN = 'opaque_reviewer_session_token_test_123456';
+const VIEWER_SESSION_TOKEN = 'opaque_viewer_session_token_test_123456';
+const ADMIN_SESSION_TOKEN = 'opaque_admin_session_token_test_123456';
 const PROVIDER_UUID = '11111111-2222-4333-8444-555555555555';
 const DEMO_UUID = '99999999-2222-4333-8444-555555555555';
+
+function makeMockAuthService() {
+  const sessions = new Map([
+    [
+      REVIEWER_SESSION_TOKEN,
+      {
+        sessionId: 'sess-reviewer',
+        expiresAt: '2026-12-28T20:00:00.000Z',
+        user: { id: '33333333-2222-4333-8444-555555555555', email: 'rev@example.com', displayName: 'Reviewer', role: 'reviewer' },
+      },
+    ],
+    [
+      VIEWER_SESSION_TOKEN,
+      {
+        sessionId: 'sess-viewer',
+        expiresAt: '2026-12-28T20:00:00.000Z',
+        user: { id: '44444444-2222-4333-8444-555555555555', email: 'view@example.com', displayName: 'Viewer', role: 'viewer' },
+      },
+    ],
+    [
+      ADMIN_SESSION_TOKEN,
+      {
+        sessionId: 'sess-admin',
+        expiresAt: '2026-12-28T20:00:00.000Z',
+        user: { id: '55555555-2222-4333-8444-555555555555', email: 'admin@example.com', displayName: 'Admin', role: 'admin' },
+      },
+    ],
+  ]);
+
+  return {
+    async authenticateSession(token) {
+      const hit = sessions.get(token);
+      if (!hit) throw new AuthError('UNAUTHORIZED', 401, 'Session is invalid or has been revoked.');
+      return hit;
+    },
+  };
+}
 
 function callProxy(proxy, { method = 'GET', url = '/', headers = {}, body = null, remoteAddress = '127.0.0.1' } = {}) {
   return new Promise((resolve) => {
@@ -71,7 +111,7 @@ function makeFakePool({ movies = [], metadataRows = [], throwOnQuery = null } = 
     const text = String(sql);
     queries.push({ text, params });
     if (throwOnQuery && throwOnQuery.test(text)) {
-      throw new Error(`FATAL postgres://admin:${TEST_ADMIN_TOKEN}@db.internal:5432/secret SQL syntax error`);
+      throw new Error(`FATAL postgres://admin:${REVIEWER_SESSION_TOKEN}@db.internal:5432/secret SQL syntax error`);
     }
 
     if (/SELECT metadata\.provider_name/i.test(text)) {
@@ -138,6 +178,7 @@ function makeFakePool({ movies = [], metadataRows = [], throwOnQuery = null } = 
             canonical_movie_id: params[2],
             review_status: params[3],
             review_note: params[4],
+            reviewed_by_user_id: params[5] ?? null,
             reviewed_at: '2026-12-27T12:05:00.000Z',
           },
         ],
@@ -165,8 +206,10 @@ function makeFakePool({ movies = [], metadataRows = [], throwOnQuery = null } = 
 
 async function main() {
   const results = [];
-  const authHeaders = { Authorization: `Bearer ${TEST_ADMIN_TOKEN}` };
+  const authHeaders = { Authorization: `Bearer ${REVIEWER_SESSION_TOKEN}` };
   const jsonAuthHeaders = { ...authHeaders, 'Content-Type': 'application/json' };
+  const viewerHeaders = { Authorization: `Bearer ${VIEWER_SESSION_TOKEN}` };
+  const adminHeaders = { Authorization: `Bearer ${ADMIN_SESSION_TOKEN}` };
 
   const sampleMovies = [
     {
@@ -196,20 +239,27 @@ async function main() {
     },
   ];
 
-  // 1. Disabled by default (501) when CINECOMPARE_REVIEW_ADMIN_TOKEN is unset; health reports false
+  // 1. Disabled by default (501) without authService; static token completely deprecated
   {
     const db = makeFakePool({ movies: sampleMovies, metadataRows: sampleMetadata });
     const proxy = createProxyServer({
       autoConnectDb: false,
-      reviewAdminToken: '',
+      reviewAdminToken: 'legacy_static_token_must_be_ignored',
       matchingService: createTmdbMovieMatchReview({ pool: db.pool }),
     });
     const health = await callProxy(proxy, { method: 'GET', url: '/api/health' });
-    assert.equal(JSON.parse(health.body).reviewApiConfigured, false);
-    const pending = await callProxy(proxy, { method: 'GET', url: '/api/review/tmdb/pending' });
+    const healthBody = JSON.parse(health.body);
+    assert.equal(healthBody.reviewApiConfigured, false);
+    assert.equal(healthBody.authConfigured, false);
+    assert.equal(healthBody.staticReviewTokenDeprecated, true);
+    const pending = await callProxy(proxy, {
+      method: 'GET',
+      url: '/api/review/tmdb/pending',
+      headers: { Authorization: 'Bearer legacy_static_token_must_be_ignored' },
+    });
     assert.equal(pending.statusCode, 501);
-    assert.equal(JSON.parse(pending.body).error, 'REVIEW_API_DISABLED');
-    results.push('Fail-closed 501 when CINECOMPARE_REVIEW_ADMIN_TOKEN is unset');
+    assert.equal(JSON.parse(pending.body).error, 'AUTH_NOT_CONFIGURED');
+    results.push('Fail-closed 501 without authService & static token deprecated');
   }
 
   // 2. Missing / wrong / malformed bearer token -> 401 with WWW-Authenticate and no token echo
@@ -217,7 +267,7 @@ async function main() {
     const db = makeFakePool({ movies: sampleMovies, metadataRows: sampleMetadata });
     const proxy = createProxyServer({
       autoConnectDb: false,
-      reviewAdminToken: TEST_ADMIN_TOKEN,
+      authService: makeMockAuthService(),
       matchingService: createTmdbMovieMatchReview({ pool: db.pool }),
     });
     const rMissing = await callProxy(proxy, { method: 'GET', url: '/api/review/tmdb/pending' });
@@ -229,22 +279,22 @@ async function main() {
     const rScheme = await callProxy(proxy, {
       method: 'GET',
       url: '/api/review/tmdb/pending',
-      headers: { Authorization: `Basic ${TEST_ADMIN_TOKEN}` },
+      headers: { Authorization: `Basic ${REVIEWER_SESSION_TOKEN}` },
     });
     for (const r of [rMissing, rWrong, rScheme]) {
       assert.equal(r.statusCode, 401);
       assert.equal(r.headers['WWW-Authenticate'], 'Bearer');
-      assert.equal(r.body.includes(TEST_ADMIN_TOKEN), false);
+      assert.equal(r.body.includes(REVIEWER_SESSION_TOKEN), false);
     }
-    assert.equal(db.queries.length, 0, 'Unauthenticated requests must never touch the database');
-    results.push('Authentication rejects missing/wrong/non-Bearer tokens without hitting DB');
+    assert.equal(db.queries.length, 0, 'Unauthenticated requests must never touch the review DB');
+    results.push('Authentication rejects missing/wrong/non-Bearer session tokens');
   }
 
-  // 3. Authenticated but no DB configured -> 501 REVIEW_DATABASE_NOT_CONFIGURED
+  // 3. Authenticated but no matching DB service -> 501 REVIEW_DATABASE_NOT_CONFIGURED
   {
     const proxy = createProxyServer({
       autoConnectDb: false,
-      reviewAdminToken: TEST_ADMIN_TOKEN,
+      authService: makeMockAuthService(),
     });
     const res = await callProxy(proxy, {
       method: 'GET',
@@ -256,12 +306,12 @@ async function main() {
     results.push('Authenticated request without DB returns 501 honestly');
   }
 
-  // 4. Method enforcement & CORS preflight preservation
+  // 4. Method enforcement & scoped CORS preflight
   {
     const db = makeFakePool({ movies: sampleMovies, metadataRows: sampleMetadata });
     const proxy = createProxyServer({
       autoConnectDb: false,
-      reviewAdminToken: TEST_ADMIN_TOKEN,
+      authService: makeMockAuthService(),
       matchingService: createTmdbMovieMatchReview({ pool: db.pool }),
     });
     assert.equal(
@@ -295,13 +345,13 @@ async function main() {
     const db = makeFakePool({ movies: sampleMovies, metadataRows: sampleMetadata });
     const proxy = createProxyServer({
       autoConnectDb: false,
-      reviewAdminToken: TEST_ADMIN_TOKEN,
+      authService: makeMockAuthService(),
       matchingService: createTmdbMovieMatchReview({ pool: db.pool }),
     });
     const pendingRes = await callProxy(proxy, {
       method: 'GET',
       url: '/api/review/tmdb/pending?limit=10',
-      headers: authHeaders,
+      headers: viewerHeaders,
     });
     assert.equal(pendingRes.statusCode, 200);
     assert.equal(JSON.parse(pendingRes.body).items.length, 1);
@@ -351,14 +401,27 @@ async function main() {
     results.push('Pending, provider-only canonical search (wildcard-escaped) & history');
   }
 
-  // 6. POST decision validation, body-size cap (413), content-type (415), demo rejection (422), zero canonical mutations
+  // 6. POST decision validation, body-size cap (413), content-type (415), demo rejection (422), RBAC (403)
   {
     const db = makeFakePool({ movies: sampleMovies, metadataRows: sampleMetadata });
     const proxy = createProxyServer({
       autoConnectDb: false,
-      reviewAdminToken: TEST_ADMIN_TOKEN,
+      authService: makeMockAuthService(),
       matchingService: createTmdbMovieMatchReview({ pool: db.pool }),
     });
+
+    // viewer blocked on /decision
+    assert.equal(
+      (
+        await callProxy(proxy, {
+          method: 'POST',
+          url: '/api/review/tmdb/decision',
+          headers: { ...viewerHeaders, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ externalId: '501', decision: 'reject' }),
+        })
+      ).statusCode,
+      403
+    );
 
     // 415 wrong content type
     assert.equal(
@@ -459,11 +522,11 @@ async function main() {
     });
     assert.equal(missingMeta.statusCode, 404);
 
-    // 200 valid approve & zero canonical mutations
+    // 200 valid approve (with reviewed_by_user_id attribution) & zero canonical mutations
     const okApprove = await callProxy(proxy, {
       method: 'POST',
       url: '/api/review/tmdb/decision',
-      headers: jsonAuthHeaders,
+      headers: { ...adminHeaders, 'Content-Type': 'application/json' },
       body: JSON.stringify({
         externalId: '501',
         decision: 'approve',
@@ -474,6 +537,7 @@ async function main() {
     assert.equal(okApprove.statusCode, 200);
     const approveBody = JSON.parse(okApprove.body);
     assert.equal(approveBody.review.review_status, 'approved');
+    assert.equal(approveBody.review.reviewed_by_user_id, '55555555-2222-4333-8444-555555555555');
     assert.equal(approveBody.mutatesCanonicalMovies, false);
     assert.equal(
       db.queries.some((q) =>
@@ -484,7 +548,7 @@ async function main() {
       false,
       'Review decisions must never mutate movies, showtimes, cinemas, or provider_movie_metadata'
     );
-    results.push('Decision validation, 415/413/400/422/404 guards & zero canonical writes');
+    results.push('Decision validation, RBAC 403, 415/413/400/422/404 guards & zero canonical writes');
   }
 
   // 7. Dedicated review API rate limiting (429) including on failed auth attempts
@@ -492,7 +556,7 @@ async function main() {
     const db = makeFakePool({ movies: sampleMovies, metadataRows: sampleMetadata });
     const proxy = createProxyServer({
       autoConnectDb: false,
-      reviewAdminToken: TEST_ADMIN_TOKEN,
+      authService: makeMockAuthService(),
       reviewRateLimitMax: 2,
       rateLimitMax: 100,
       matchingService: createTmdbMovieMatchReview({ pool: db.pool }),
@@ -525,7 +589,7 @@ async function main() {
     const db = makeFakePool({ throwOnQuery: /SELECT metadata\.provider_name/i });
     const proxy = createProxyServer({
       autoConnectDb: false,
-      reviewAdminToken: TEST_ADMIN_TOKEN,
+      authService: makeMockAuthService(),
       matchingService: createTmdbMovieMatchReview({ pool: db.pool }),
     });
     const res = await callProxy(proxy, {
@@ -534,7 +598,7 @@ async function main() {
       headers: authHeaders,
     });
     assert.equal(res.statusCode, 500);
-    assert.equal(res.body.includes(TEST_ADMIN_TOKEN), false);
+    assert.equal(res.body.includes(REVIEWER_SESSION_TOKEN), false);
     assert.equal(res.body.includes('postgres://'), false);
     assert.equal(res.body.includes('db.internal'), false);
     assert.equal(res.body.includes('SQL syntax'), false);
@@ -542,7 +606,7 @@ async function main() {
     results.push('DB error redaction hides DSN, token & internal SQL details');
   }
 
-  // 9. Frontend bundle secret hygiene: zero CINECOMPARE_REVIEW_ADMIN_TOKEN in src/
+  // 9. Frontend bundle secret hygiene: zero server auth env vars in src/
   {
     const srcDir = path.join(projectRoot, 'src');
     const walk = (dir) =>
@@ -554,11 +618,12 @@ async function main() {
       const content = fs.readFileSync(file, 'utf8');
       assert(
         !content.includes('CINECOMPARE_REVIEW_ADMIN_TOKEN') &&
-          !content.includes('CINECOMPARE_REVIEW_RATE_LIMIT_MAX'),
+          !content.includes('CINECOMPARE_REVIEW_RATE_LIMIT_MAX') &&
+          !content.includes('CINECOMPARE_AUTH_IP_HASH_SALT'),
         `Review admin secret leaked into frontend file ${file}`
       );
     }
-    results.push('Frontend hygiene: zero review admin env references in src/');
+    results.push('Frontend hygiene: zero review/auth server env references in src/');
   }
 
   console.log('--- CINECOMPARE TMDB REVIEW API TEST REPORT ---');

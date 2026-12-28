@@ -1274,9 +1274,26 @@ async function main() {
       },
     };
 
+    const { AuthError } = await import('../server/auth/sessionService.mjs');
     const reviewProxy = createProxyServer({
       autoConnectDb: false,
-      reviewAdminToken: reviewToken,
+      authService: {
+        async authenticateSession(token) {
+          if (token !== reviewToken) {
+            throw new AuthError('UNAUTHORIZED', 401, 'Session is invalid or has been revoked.');
+          }
+          return {
+            sessionId: 'sess-stage-c',
+            expiresAt: '2026-12-28T20:00:00.000Z',
+            user: {
+              id: '66666666-3333-4444-8555-666666666666',
+              email: 'reviewer@example.com',
+              displayName: 'Stage C Reviewer',
+              role: 'reviewer',
+            },
+          };
+        },
+      },
       matchingService: createTmdbMovieMatchReview({ pool: reviewPool }),
     });
     const origFetchReview = globalThis.fetch;

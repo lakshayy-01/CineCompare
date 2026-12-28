@@ -1,7 +1,13 @@
-import crypto from 'node:crypto';
 import http from 'node:http';
 import { isIP } from 'node:net';
 import { URL } from 'node:url';
+import { ALLOWED_AUDIT_ACTIONS, createAuditLogService } from './auth/auditLog.mjs';
+import { hashClientIp } from './auth/passwords.mjs';
+import {
+  AuthError,
+  createAdminAuthService,
+  hasPermission,
+} from './auth/sessionService.mjs';
 import { createDbPool, resolveDbDataScope } from './db/client.mjs';
 import { createCinemaDbRepository } from './db/repository.mjs';
 import { createTmdbMovieMatchReview } from './providers/tmdb/matching.mjs';
@@ -32,6 +38,7 @@ const PROVIDER_NAME = process.env.CINECOMPARE_PROVIDER_NAME || '';
 const MAX_REQUEST_URL_LENGTH = 2048;
 const DEFAULT_TMDB_PREVIEW_CACHE_TTL_MS = 15 * 60 * 1000;
 const MAX_REVIEW_BODY_BYTES = 16 * 1024;
+const MAX_AUTH_BODY_BYTES = 4 * 1024;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const PROVIDER_NAME_RE = /^[a-z0-9_-]{1,64}$/i;
 const NUMERIC_EXTERNAL_ID_RE = /^\d{1,20}$/;
@@ -42,6 +49,8 @@ const ALLOWED_DECISION_KEYS = new Set([
   'canonicalMovieId',
   'reviewNote',
 ]);
+const ALLOWED_LOGIN_KEYS = new Set(['email', 'password']);
+const ALLOWED_REVOKE_KEYS = new Set(['userId']);
 
 function resolvePositiveInteger(raw, fallback) {
   const value = Number(raw);
@@ -84,41 +93,46 @@ function resolveClientIp(req, trustedProxyIps) {
   return chain[index] || peer;
 }
 
-function sendJson(res, statusCode, payload, extraHeaders = {}) {
-  res.writeHead(statusCode, {
-    'Content-Type': 'application/json; charset=utf-8',
-    'Access-Control-Allow-Origin': ALLOWED_ORIGIN,
-    'Access-Control-Allow-Methods': 'GET, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, Accept',
+function parseAllowedOrigins(value) {
+  const entries = Array.isArray(value)
+    ? value
+    : typeof value === 'string'
+      ? value.split(',')
+      : [];
+  return new Set(entries.map((item) => String(item).trim()).filter((item) => item && item !== '*'));
+}
+
+function buildSecurityHeaders({ enableHsts = false } = {}) {
+  const headers = {
     'Cache-Control': 'no-store',
     'Vary': 'Origin',
     'X-Content-Type-Options': 'nosniff',
     'X-Frame-Options': 'DENY',
     'Referrer-Policy': 'no-referrer',
-    ...extraHeaders,
-  });
-  res.end(JSON.stringify(payload, null, 2));
+    'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'",
+  };
+  if (enableHsts) {
+    headers['Strict-Transport-Security'] = 'max-age=31536000; includeSubDomains';
+  }
+  return headers;
 }
 
-function sendOptions(res, allowMethods = 'GET, OPTIONS', allowHeaders = 'Content-Type, Accept') {
-  res.writeHead(204, {
-    'Access-Control-Allow-Origin': ALLOWED_ORIGIN,
+function resolveCorsHeaders(req, allowedOrigins, allowMethods, allowHeaders) {
+  const rawOrigin = req?.headers?.origin;
+  const origin = typeof rawOrigin === 'string' ? rawOrigin.trim() : '';
+  const hasOrigin = origin.length > 0;
+  const originAllowed = !hasOrigin || allowedOrigins.has(origin);
+
+  const corsHeaders = {
     'Access-Control-Allow-Methods': allowMethods,
     'Access-Control-Allow-Headers': allowHeaders,
-    'Cache-Control': 'no-store',
-    'Vary': 'Origin',
-    'X-Content-Type-Options': 'nosniff',
-    'X-Frame-Options': 'DENY',
-    'Referrer-Policy': 'no-referrer',
-  });
-  res.end();
-}
-
-function timingSafeTokenMatch(expectedToken, providedToken) {
-  if (!expectedToken || !providedToken) return false;
-  const expectedDigest = crypto.createHash('sha256').update(expectedToken, 'utf8').digest();
-  const providedDigest = crypto.createHash('sha256').update(providedToken, 'utf8').digest();
-  return crypto.timingSafeEqual(expectedDigest, providedDigest);
+  };
+  if (hasOrigin && originAllowed) {
+    corsHeaders['Access-Control-Allow-Origin'] = origin;
+  } else if (!hasOrigin && allowedOrigins.size === 1) {
+    corsHeaders['Access-Control-Allow-Origin'] = [...allowedOrigins][0];
+  }
+  return { originAllowed, hasOrigin, corsHeaders };
 }
 
 function extractBearerToken(req) {
@@ -259,6 +273,36 @@ function validateDecisionPayload(body) {
   };
 }
 
+function validateLoginPayload(body) {
+  for (const key of Object.keys(body)) {
+    if (!ALLOWED_LOGIN_KEYS.has(key)) {
+      return { ok: false, message: `Unexpected field "${key}" in login payload.` };
+    }
+  }
+  if (typeof body.email !== 'string' || !body.email.trim() || body.email.trim().length > 254) {
+    return { ok: false, message: 'A valid email string is required.' };
+  }
+  if (typeof body.password !== 'string' || body.password.length === 0 || body.password.length > 256) {
+    return { ok: false, message: 'A valid password string is required.' };
+  }
+  return { ok: true, value: { email: body.email.trim().toLowerCase(), password: body.password } };
+}
+
+function validateRevokePayload(body) {
+  for (const key of Object.keys(body)) {
+    if (!ALLOWED_REVOKE_KEYS.has(key)) {
+      return { ok: false, message: `Unexpected field "${key}" in revoke payload.` };
+    }
+  }
+  if (body.userId === undefined || body.userId === null) {
+    return { ok: true, value: { userId: null } };
+  }
+  if (typeof body.userId !== 'string' || !UUID_RE.test(body.userId.trim())) {
+    return { ok: false, message: 'userId must be a valid UUID when provided.' };
+  }
+  return { ok: true, value: { userId: body.userId.trim() } };
+}
+
 function unconfiguredPayload(endpoint, query) {
   return {
     error: 'PROVIDER_NOT_CONFIGURED',
@@ -300,11 +344,17 @@ export function createProxyServer(options = {}) {
   let pool = null;
   let repository = options.repository ?? null;
   let matchingService = options.matchingService ?? null;
+  let auditLogService = options.auditLogService ?? null;
+  let authService = options.authService ?? null;
   let dbInitError = null;
   let dbScope = null;
-  const reviewAdminToken = (
-    options.reviewAdminToken ?? process.env.CINECOMPARE_REVIEW_ADMIN_TOKEN ?? ''
-  ).trim();
+  const allowedOrigins = parseAllowedOrigins(options.allowedOrigins ?? ALLOWED_ORIGIN);
+  const enableHsts =
+    options.enableHsts ??
+    String(process.env.CINECOMPARE_ENABLE_HSTS ?? '').trim().toLowerCase() === 'true';
+  const ipHashSalt = options.ipHashSalt ?? process.env.CINECOMPARE_AUTH_IP_HASH_SALT ?? '';
+  const baseSecurityHeaders = buildSecurityHeaders({ enableHsts });
+
   const rateLimitMax = resolvePositiveInteger(
     options.rateLimitMax ?? process.env.CINECOMPARE_RATE_LIMIT_MAX,
     120
@@ -312,6 +362,10 @@ export function createProxyServer(options = {}) {
   const reviewRateLimitMax = resolvePositiveInteger(
     options.reviewRateLimitMax ?? process.env.CINECOMPARE_REVIEW_RATE_LIMIT_MAX,
     30
+  );
+  const authRateLimitMax = resolvePositiveInteger(
+    options.authRateLimitMax ?? process.env.CINECOMPARE_AUTH_RATE_LIMIT_MAX,
+    10
   );
   const rateLimitWindowMs = resolvePositiveInteger(
     options.rateLimitWindowMs ?? process.env.CINECOMPARE_RATE_LIMIT_WINDOW_MS,
@@ -322,6 +376,42 @@ export function createProxyServer(options = {}) {
   );
   const rateLimitBuckets = new Map();
   const reviewRateLimitBuckets = new Map();
+  const authRateLimitBuckets = new Map();
+
+  function sendJsonForReq(req, res, statusCode, payload, extraHeaders = {}, cors = null) {
+    const { corsHeaders } = resolveCorsHeaders(
+      req,
+      allowedOrigins,
+      cors?.methods ?? 'GET, OPTIONS',
+      cors?.headers ?? 'Content-Type, Accept'
+    );
+    res.writeHead(statusCode, {
+      'Content-Type': 'application/json; charset=utf-8',
+      ...baseSecurityHeaders,
+      ...corsHeaders,
+      ...extraHeaders,
+    });
+    res.end(JSON.stringify(payload, null, 2));
+  }
+
+  function sendOptionsForReq(
+    req,
+    res,
+    allowMethods = 'GET, OPTIONS',
+    allowHeaders = 'Content-Type, Accept'
+  ) {
+    const { originAllowed, corsHeaders } = resolveCorsHeaders(
+      req,
+      allowedOrigins,
+      allowMethods,
+      allowHeaders
+    );
+    res.writeHead(originAllowed ? 204 : 403, {
+      ...baseSecurityHeaders,
+      ...corsHeaders,
+    });
+    res.end();
+  }
 
   function consumeBucket(buckets, maxRequests, req, now = Date.now()) {
     // Forwarded client IPs are accepted only when the direct peer is allowlisted.
@@ -359,6 +449,10 @@ export function createProxyServer(options = {}) {
     return consumeBucket(reviewRateLimitBuckets, reviewRateLimitMax, req, now);
   }
 
+  function consumeAuthRateLimit(req, now = Date.now()) {
+    return consumeBucket(authRateLimitBuckets, authRateLimitMax, req, now);
+  }
+
   const tmdbConnector = options.tmdbConnector ?? createTmdbMetadataConnector();
   const tmdbCacheTtlMs =
     Number.isFinite(options.tmdbCacheTtlMs) && options.tmdbCacheTtlMs >= 0
@@ -375,6 +469,17 @@ export function createProxyServer(options = {}) {
       if (!matchingService) {
         matchingService = createTmdbMovieMatchReview({ pool });
       }
+      if (!auditLogService) {
+        auditLogService = createAuditLogService({ pool });
+      }
+      if (!authService) {
+        authService = createAdminAuthService({
+          pool,
+          auditLog: auditLogService,
+          ipHashSalt,
+          nowFn,
+        });
+      }
     } catch (err) {
       dbInitError = err instanceof Error ? err.message : 'Database initialization error.';
     }
@@ -383,6 +488,9 @@ export function createProxyServer(options = {}) {
   }
 
   const server = http.createServer(async (req, res) => {
+    const sendJson = (r, code, payload, extra = {}) => sendJsonForReq(req, r, code, payload, extra);
+    const sendOptions = (r, methods, headers) => sendOptionsForReq(req, r, methods, headers);
+
     try {
       if (!req.url || !req.method) {
         sendJson(res, 400, { error: 'BAD_REQUEST', message: 'Invalid HTTP request.' });
@@ -401,18 +509,49 @@ export function createProxyServer(options = {}) {
       const pathname = parsedUrl.pathname;
       const q = parsedUrl.searchParams;
       const isReviewRoute = pathname.startsWith('/api/review/tmdb/');
+      const isAuthRoute = pathname.startsWith('/api/auth/admin/');
+      const protectedCors = {
+        methods: 'GET, POST, OPTIONS',
+        headers: 'Content-Type, Accept, Authorization',
+      };
 
       // CORS preflight is not an application data request. It still receives
-      // the same baseline security headers and can be rate-limited at the edge.
+      // strict origin validation and baseline security headers.
       if (req.method === 'OPTIONS') {
-        if (pathname === '/api/review/tmdb/decision') {
+        if (
+          pathname === '/api/review/tmdb/decision' ||
+          pathname === '/api/auth/admin/login' ||
+          pathname === '/api/auth/admin/logout' ||
+          pathname === '/api/auth/admin/revoke-sessions'
+        ) {
           sendOptions(res, 'POST, OPTIONS', 'Content-Type, Accept, Authorization');
-        } else if (isReviewRoute) {
+        } else if (isReviewRoute || isAuthRoute) {
           sendOptions(res, 'GET, OPTIONS', 'Content-Type, Accept, Authorization');
         } else {
           sendOptions(res);
         }
         return;
+      }
+
+      // Reject state-changing browser requests from origins outside the allowlist.
+      if (req.method !== 'GET') {
+        const originCheck = resolveCorsHeaders(
+          req,
+          allowedOrigins,
+          protectedCors.methods,
+          protectedCors.headers
+        );
+        if (originCheck.hasOrigin && !originCheck.originAllowed) {
+          sendJsonForReq(
+            req,
+            res,
+            403,
+            { error: 'ORIGIN_NOT_ALLOWED', message: 'Cross-origin request denied.' },
+            {},
+            protectedCors
+          );
+          return;
+        }
       }
 
       const rate = consumeRateLimit(req);
@@ -433,14 +572,263 @@ export function createProxyServer(options = {}) {
         return;
       }
 
-      // Internal prototype manual review API (strictly fail-closed, never alters movies/showtimes).
+      // DB-backed admin authentication endpoints (opaque in-memory bearer tokens, zero static fallback).
+      if (isAuthRoute) {
+        const authCors = {
+          methods: pathname === '/api/auth/admin/me' ? 'GET, OPTIONS' : 'POST, OPTIONS',
+          headers: 'Content-Type, Accept, Authorization',
+        };
+        const isLoginRoute = pathname === '/api/auth/admin/login';
+        const isLogoutRoute = pathname === '/api/auth/admin/logout';
+        const isMeRoute = pathname === '/api/auth/admin/me';
+        const isRevokeRoute = pathname === '/api/auth/admin/revoke-sessions';
+
+        if (!isLoginRoute && !isLogoutRoute && !isMeRoute && !isRevokeRoute) {
+          sendJsonForReq(
+            req,
+            res,
+            404,
+            { error: 'NOT_FOUND', path: pathname, message: 'Unknown auth endpoint.' },
+            {},
+            authCors
+          );
+          return;
+        }
+
+        if (isMeRoute && req.method !== 'GET') {
+          sendJsonForReq(
+            req,
+            res,
+            405,
+            { error: 'METHOD_NOT_ALLOWED', message: 'Session info endpoint supports GET only.' },
+            { Allow: 'GET, OPTIONS' },
+            authCors
+          );
+          return;
+        }
+        if (!isMeRoute && req.method !== 'POST') {
+          sendJsonForReq(
+            req,
+            res,
+            405,
+            { error: 'METHOD_NOT_ALLOWED', message: 'Auth endpoint supports POST only.' },
+            { Allow: 'POST, OPTIONS' },
+            authCors
+          );
+          return;
+        }
+
+        if (isLoginRoute) {
+          const authRate = consumeAuthRateLimit(req);
+          if (!authRate.allowed) {
+            sendJsonForReq(
+              req,
+              res,
+              429,
+              {
+                error: 'RATE_LIMITED',
+                message: 'Too many login attempts. Please retry after the indicated delay.',
+              },
+              {
+                'Retry-After': String(authRate.retryAfterSeconds),
+                'X-RateLimit-Limit': String(authRateLimitMax),
+                'X-RateLimit-Remaining': '0',
+              },
+              authCors
+            );
+            return;
+          }
+        } else {
+          const reviewRate = consumeReviewRateLimit(req);
+          if (!reviewRate.allowed) {
+            sendJsonForReq(
+              req,
+              res,
+              429,
+              {
+                error: 'RATE_LIMITED',
+                message: 'Too many auth requests. Please retry after the indicated delay.',
+              },
+              {
+                'Retry-After': String(reviewRate.retryAfterSeconds),
+                'X-RateLimit-Limit': String(reviewRateLimitMax),
+                'X-RateLimit-Remaining': '0',
+              },
+              authCors
+            );
+            return;
+          }
+        }
+
+        if (!authService) {
+          sendJsonForReq(
+            req,
+            res,
+            501,
+            {
+              error: 'AUTH_NOT_CONFIGURED',
+              message:
+                'Admin authentication is disabled: DB-backed authentication (DATABASE_URL) is not configured server-side.',
+            },
+            {},
+            authCors
+          );
+          return;
+        }
+
+        try {
+          const clientIp = resolveClientIp(req, trustedProxyIps);
+          if (isLoginRoute) {
+            const contentType = String(req.headers?.['content-type'] ?? '').trim().toLowerCase();
+            if (!/^application\/json(?:\s*;|$)/.test(contentType)) {
+              sendJsonForReq(
+                req,
+                res,
+                415,
+                { error: 'UNSUPPORTED_MEDIA_TYPE', message: 'Content-Type must be application/json.' },
+                {},
+                authCors
+              );
+              return;
+            }
+            const rawBody = await readJsonBody(req, MAX_AUTH_BODY_BYTES);
+            const validated = validateLoginPayload(rawBody);
+            if (!validated.ok) {
+              sendJsonForReq(
+                req,
+                res,
+                400,
+                { error: 'INVALID_REQUEST', message: validated.message },
+                {},
+                authCors
+              );
+              return;
+            }
+            const session = await authService.login({
+              email: validated.value.email,
+              password: validated.value.password,
+              clientIp,
+              userAgent: req.headers?.['user-agent'] ?? null,
+            });
+            sendJsonForReq(req, res, 200, session, {}, authCors);
+            return;
+          }
+
+          const token = extractBearerToken(req);
+          const authenticated = await authService.authenticateSession(token);
+
+          if (isMeRoute) {
+            sendJsonForReq(
+              req,
+              res,
+              200,
+              {
+                user: authenticated.user,
+                session: { id: authenticated.sessionId, expiresAt: authenticated.expiresAt },
+              },
+              {},
+              authCors
+            );
+            return;
+          }
+
+          if (isLogoutRoute) {
+            const result = await authService.logout({
+              token,
+              actor: authenticated.user,
+              clientIp,
+            });
+            sendJsonForReq(req, res, 200, result, {}, authCors);
+            return;
+          }
+
+          // POST /api/auth/admin/revoke-sessions
+          const contentType = String(req.headers?.['content-type'] ?? '').trim().toLowerCase();
+          if (!/^application\/json(?:\s*;|$)/.test(contentType)) {
+            sendJsonForReq(
+              req,
+              res,
+              415,
+              { error: 'UNSUPPORTED_MEDIA_TYPE', message: 'Content-Type must be application/json.' },
+              {},
+              authCors
+            );
+            return;
+          }
+          const rawBody = await readJsonBody(req, MAX_AUTH_BODY_BYTES);
+          const validated = validateRevokePayload(rawBody);
+          if (!validated.ok) {
+            sendJsonForReq(
+              req,
+              res,
+              400,
+              { error: 'INVALID_REQUEST', message: validated.message },
+              {},
+              authCors
+            );
+            return;
+          }
+          const revoked = await authService.revokeUserSessions({
+            targetUserId: validated.value.userId ?? authenticated.user.id,
+            actor: authenticated.user,
+            clientIp,
+          });
+          sendJsonForReq(req, res, 200, revoked, {}, authCors);
+          return;
+        } catch (err) {
+          if (err instanceof PayloadTooLargeError) {
+            sendJsonForReq(req, res, 413, { error: 'PAYLOAD_TOO_LARGE', message: err.message }, {}, authCors);
+            return;
+          }
+          if (err instanceof InvalidJsonBodyError) {
+            sendJsonForReq(req, res, 400, { error: 'INVALID_JSON', message: err.message }, {}, authCors);
+            return;
+          }
+          if (err instanceof AuthError) {
+            const extra = {};
+            if (err.status === 401) extra['WWW-Authenticate'] = 'Bearer';
+            if (err.retryAfterSeconds) extra['Retry-After'] = String(err.retryAfterSeconds);
+            sendJsonForReq(
+              req,
+              res,
+              err.status,
+              { error: err.code, message: err.message },
+              extra,
+              authCors
+            );
+            return;
+          }
+          sendJsonForReq(
+            req,
+            res,
+            500,
+            {
+              error: 'INTERNAL_SERVER_ERROR',
+              message: 'Authentication request failed.',
+              timestamp: new Date().toISOString(),
+            },
+            {},
+            authCors
+          );
+          return;
+        }
+      }
+
+      // Manual metadata review API (RBAC + DB-backed session auth; zero static token fallback).
       if (isReviewRoute) {
-        const reviewHeaders = {
-          'Access-Control-Allow-Headers': 'Content-Type, Accept, Authorization',
+        const isDecisionRoute = pathname === '/api/review/tmdb/decision';
+        const isPendingRoute = pathname === '/api/review/tmdb/pending';
+        const isCanonicalRoute = pathname === '/api/review/tmdb/canonical-movies';
+        const isHistoryRoute = pathname === '/api/review/tmdb/history';
+        const isAuditLogsRoute = pathname === '/api/review/tmdb/audit-logs';
+        const reviewCors = {
+          methods: isDecisionRoute ? 'POST, OPTIONS' : 'GET, OPTIONS',
+          headers: 'Content-Type, Accept, Authorization',
         };
         const reviewRate = consumeReviewRateLimit(req);
         if (!reviewRate.allowed) {
-          sendJson(
+          sendJsonForReq(
+            req,
             res,
             429,
             {
@@ -448,105 +836,206 @@ export function createProxyServer(options = {}) {
               message: 'Too many review API requests. Please retry after the indicated delay.',
             },
             {
-              ...reviewHeaders,
               'Retry-After': String(reviewRate.retryAfterSeconds),
               'X-RateLimit-Limit': String(reviewRateLimitMax),
               'X-RateLimit-Remaining': '0',
-            }
+            },
+            reviewCors
           );
           return;
         }
 
-        const isDecisionRoute = pathname === '/api/review/tmdb/decision';
-        const isPendingRoute = pathname === '/api/review/tmdb/pending';
-        const isCanonicalRoute = pathname === '/api/review/tmdb/canonical-movies';
-        const isHistoryRoute = pathname === '/api/review/tmdb/history';
-
-        if (!isDecisionRoute && !isPendingRoute && !isCanonicalRoute && !isHistoryRoute) {
-          sendJson(
+        if (
+          !isDecisionRoute &&
+          !isPendingRoute &&
+          !isCanonicalRoute &&
+          !isHistoryRoute &&
+          !isAuditLogsRoute
+        ) {
+          sendJsonForReq(
+            req,
             res,
             404,
             { error: 'NOT_FOUND', path: pathname, message: 'Unknown review API endpoint.' },
-            reviewHeaders
+            {},
+            reviewCors
           );
           return;
         }
 
         if (isDecisionRoute && req.method !== 'POST') {
-          sendJson(
+          sendJsonForReq(
+            req,
             res,
             405,
             { error: 'METHOD_NOT_ALLOWED', message: 'Review decision endpoint supports POST only.' },
-            { ...reviewHeaders, Allow: 'POST, OPTIONS', 'Access-Control-Allow-Methods': 'POST, OPTIONS' }
+            { Allow: 'POST, OPTIONS' },
+            reviewCors
           );
           return;
         }
 
         if (!isDecisionRoute && req.method !== 'GET') {
-          sendJson(
+          sendJsonForReq(
+            req,
             res,
             405,
             { error: 'METHOD_NOT_ALLOWED', message: 'Read-only review endpoint supports GET only.' },
-            { ...reviewHeaders, Allow: 'GET, OPTIONS' }
+            { Allow: 'GET, OPTIONS' },
+            reviewCors
           );
           return;
         }
 
-        if (!reviewAdminToken) {
-          sendJson(
+        if (!authService) {
+          sendJsonForReq(
+            req,
             res,
             501,
             {
-              error: 'REVIEW_API_DISABLED',
+              error: 'AUTH_NOT_CONFIGURED',
               message:
-                'Manual review API is disabled: CINECOMPARE_REVIEW_ADMIN_TOKEN is not configured server-side.',
+                'Manual review API is disabled: DB-backed admin authentication is not configured. Static CINECOMPARE_REVIEW_ADMIN_TOKEN is deprecated.',
             },
-            reviewHeaders
+            {},
+            reviewCors
           );
           return;
         }
 
-        const providedToken = extractBearerToken(req);
-        if (!timingSafeTokenMatch(reviewAdminToken, providedToken)) {
-          sendJson(
+        let authenticated;
+        try {
+          const providedToken = extractBearerToken(req);
+          authenticated = await authService.authenticateSession(providedToken);
+        } catch (err) {
+          if (err instanceof AuthError) {
+            sendJsonForReq(
+              req,
+              res,
+              err.status,
+              { error: err.code, message: err.message },
+              { 'WWW-Authenticate': 'Bearer' },
+              reviewCors
+            );
+            return;
+          }
+          sendJsonForReq(
+            req,
             res,
-            401,
+            500,
             {
-              error: 'UNAUTHORIZED',
-              message: 'Valid Bearer reviewer token is required.',
+              error: 'INTERNAL_SERVER_ERROR',
+              message: 'Authentication verification failed.',
+              timestamp: new Date().toISOString(),
             },
-            { ...reviewHeaders, 'WWW-Authenticate': 'Bearer' }
+            {},
+            reviewCors
           );
           return;
         }
 
-        if (!matchingService) {
-          sendJson(
+        const requiredPermission = isAuditLogsRoute
+          ? 'audit:read'
+          : isDecisionRoute
+            ? 'review:decide'
+            : 'review:read';
+        if (!hasPermission(authenticated.user.role, requiredPermission)) {
+          sendJsonForReq(
+            req,
+            res,
+            403,
+            {
+              error: 'FORBIDDEN',
+              message: 'Insufficient role permission for this review operation.',
+            },
+            {},
+            reviewCors
+          );
+          return;
+        }
+
+        if (isAuditLogsRoute) {
+          if (!auditLogService) {
+            sendJsonForReq(
+              req,
+              res,
+              501,
+              {
+                error: 'AUDIT_LOG_NOT_CONFIGURED',
+                message: 'DATABASE_URL is not configured for audit log access.',
+              },
+              {},
+              reviewCors
+            );
+            return;
+          }
+        } else if (!matchingService) {
+          sendJsonForReq(
+            req,
             res,
             501,
             {
               error: 'REVIEW_DATABASE_NOT_CONFIGURED',
               message: 'DATABASE_URL is not configured for manual movie match reviews.',
             },
-            reviewHeaders
+            {},
+            reviewCors
           );
           return;
         }
 
         try {
+          if (isAuditLogsRoute) {
+            const limitRes = parseBoundedLimit(q.get('limit'), 50, 200);
+            if (!limitRes.ok) {
+              sendJsonForReq(
+                req,
+                res,
+                400,
+                { error: 'INVALID_LIMIT', message: 'limit must be an integer between 1 and 200.' },
+                {},
+                reviewCors
+              );
+              return;
+            }
+            const actionFilter = q.get('action') || null;
+            if (actionFilter && !ALLOWED_AUDIT_ACTIONS.has(actionFilter)) {
+              sendJsonForReq(
+                req,
+                res,
+                400,
+                { error: 'INVALID_ACTION', message: 'Unsupported audit action filter.' },
+                {},
+                reviewCors
+              );
+              return;
+            }
+            const actorEmailFilter = q.get('actorEmail') || null;
+            const items = await auditLogService.listAuditLogs({
+              action: actionFilter,
+              actorEmail: actorEmailFilter,
+              limit: limitRes.value,
+            });
+            sendJsonForReq(req, res, 200, { items, isDemo: false }, {}, reviewCors);
+            return;
+          }
+
           if (isPendingRoute) {
             const limitRes = parseBoundedLimit(q.get('limit'), 50, 100);
             if (!limitRes.ok) {
-              sendJson(
+              sendJsonForReq(
+                req,
                 res,
                 400,
                 { error: 'INVALID_LIMIT', message: 'limit must be an integer between 1 and 100.' },
-                reviewHeaders
+                {},
+                reviewCors
               );
               return;
             }
             const items = await matchingService.listPending({ limit: limitRes.value });
-            sendJson(
+            sendJsonForReq(
+              req,
               res,
               200,
               {
@@ -555,7 +1044,8 @@ export function createProxyServer(options = {}) {
                 requiresManualReview: true,
                 isDemo: false,
               },
-              reviewHeaders
+              {},
+              reviewCors
             );
             return;
           }
@@ -563,21 +1053,25 @@ export function createProxyServer(options = {}) {
           if (isCanonicalRoute) {
             const limitRes = parseBoundedLimit(q.get('limit'), 25, 50);
             if (!limitRes.ok) {
-              sendJson(
+              sendJsonForReq(
+                req,
                 res,
                 400,
                 { error: 'INVALID_LIMIT', message: 'limit must be an integer between 1 and 50.' },
-                reviewHeaders
+                {},
+                reviewCors
               );
               return;
             }
             const queryText = (q.get('q') ?? '').trim();
             if (queryText.length > 100) {
-              sendJson(
+              sendJsonForReq(
+                req,
                 res,
                 400,
                 { error: 'INVALID_QUERY', message: 'q must be at most 100 characters.' },
-                reviewHeaders
+                {},
+                reviewCors
               );
               return;
             }
@@ -585,7 +1079,8 @@ export function createProxyServer(options = {}) {
               query: queryText,
               limit: limitRes.value,
             });
-            sendJson(
+            sendJsonForReq(
+              req,
               res,
               200,
               {
@@ -593,7 +1088,8 @@ export function createProxyServer(options = {}) {
                 dataSource: 'provider',
                 isDemo: false,
               },
-              reviewHeaders
+              {},
+              reviewCors
             );
             return;
           }
@@ -601,26 +1097,31 @@ export function createProxyServer(options = {}) {
           if (isHistoryRoute) {
             const limitRes = parseBoundedLimit(q.get('limit'), 50, 100);
             if (!limitRes.ok) {
-              sendJson(
+              sendJsonForReq(
+                req,
                 res,
                 400,
                 { error: 'INVALID_LIMIT', message: 'limit must be an integer between 1 and 100.' },
-                reviewHeaders
+                {},
+                reviewCors
               );
               return;
             }
             const status = q.get('status') || 'all';
             if (!['all', 'approved', 'rejected'].includes(status)) {
-              sendJson(
+              sendJsonForReq(
+                req,
                 res,
                 400,
                 { error: 'INVALID_STATUS', message: 'status must be all, approved, or rejected.' },
-                reviewHeaders
+                {},
+                reviewCors
               );
               return;
             }
             const items = await matchingService.listReviews({ status, limit: limitRes.value });
-            sendJson(
+            sendJsonForReq(
+              req,
               res,
               200,
               {
@@ -629,26 +1130,25 @@ export function createProxyServer(options = {}) {
                 targetTable: 'provider_movie_match_reviews',
                 isDemo: false,
               },
-              reviewHeaders
+              {},
+              reviewCors
             );
             return;
           }
 
           // POST /api/review/tmdb/decision
-          const decisionHeaders = {
-            ...reviewHeaders,
-            'Access-Control-Allow-Methods': 'POST, OPTIONS',
-          };
           const contentType = String(req.headers?.['content-type'] ?? '').trim().toLowerCase();
           if (!/^application\/json(?:\s*;|$)/.test(contentType)) {
-            sendJson(
+            sendJsonForReq(
+              req,
               res,
               415,
               {
                 error: 'UNSUPPORTED_MEDIA_TYPE',
                 message: 'Content-Type must be application/json.',
               },
-              decisionHeaders
+              {},
+              reviewCors
             );
             return;
           }
@@ -656,17 +1156,27 @@ export function createProxyServer(options = {}) {
           const rawBody = await readJsonBody(req, MAX_REVIEW_BODY_BYTES);
           const validated = validateDecisionPayload(rawBody);
           if (!validated.ok) {
-            sendJson(
+            sendJsonForReq(
+              req,
               res,
               400,
               { error: 'INVALID_REQUEST', message: validated.message },
-              decisionHeaders
+              {},
+              reviewCors
             );
             return;
           }
 
-          const saved = await matchingService.reviewMovie(validated.value);
-          sendJson(
+          const clientIp = resolveClientIp(req, trustedProxyIps);
+          const saved = await matchingService.reviewMovie({
+            ...validated.value,
+            reviewedByUserId: authenticated.user.id,
+            actor: authenticated.user,
+            auditLog: auditLogService,
+            requestIpHash: hashClientIp(clientIp, ipHashSalt),
+          });
+          sendJsonForReq(
+            req,
             res,
             200,
             {
@@ -675,62 +1185,60 @@ export function createProxyServer(options = {}) {
               mutatesCanonicalMovies: false,
               isDemo: false,
             },
-            decisionHeaders
+            {},
+            reviewCors
           );
           return;
         } catch (err) {
           if (err instanceof PayloadTooLargeError) {
-            sendJson(
-              res,
-              413,
-              { error: 'PAYLOAD_TOO_LARGE', message: err.message },
-              { ...reviewHeaders, 'Access-Control-Allow-Methods': 'POST, OPTIONS' }
-            );
+            sendJsonForReq(req, res, 413, { error: 'PAYLOAD_TOO_LARGE', message: err.message }, {}, reviewCors);
             return;
           }
           if (err instanceof InvalidJsonBodyError) {
-            sendJson(
-              res,
-              400,
-              { error: 'INVALID_JSON', message: err.message },
-              { ...reviewHeaders, 'Access-Control-Allow-Methods': 'POST, OPTIONS' }
-            );
+            sendJsonForReq(req, res, 400, { error: 'INVALID_JSON', message: err.message }, {}, reviewCors);
             return;
           }
           if (err?.message === 'Provider movie metadata was not found.') {
-            sendJson(
+            sendJsonForReq(
+              req,
               res,
               404,
               { error: 'METADATA_NOT_FOUND', message: 'Provider movie metadata was not found.' },
-              { ...reviewHeaders, 'Access-Control-Allow-Methods': 'POST, OPTIONS' }
+              {},
+              reviewCors
             );
             return;
           }
           if (err?.message === 'Canonical target must be an existing provider-sourced movie.') {
-            sendJson(
+            sendJsonForReq(
+              req,
               res,
               422,
               {
                 error: 'INVALID_CANONICAL_TARGET',
                 message: 'Canonical target must be an existing provider-sourced movie.',
               },
-              { ...reviewHeaders, 'Access-Control-Allow-Methods': 'POST, OPTIONS' }
+              {},
+              reviewCors
             );
             return;
           }
           if (err instanceof TypeError || err instanceof RangeError) {
-            sendJson(
+            sendJsonForReq(
+              req,
               res,
               400,
               {
                 error: 'INVALID_REQUEST',
                 message: sanitizeErrorMessage(err.message),
               },
-              reviewHeaders
+              {},
+              reviewCors
             );
             return;
           }
-          sendJson(
+          sendJsonForReq(
+            req,
             res,
             500,
             {
@@ -738,7 +1246,8 @@ export function createProxyServer(options = {}) {
               message: 'Review request failed.',
               timestamp: new Date().toISOString(),
             },
-            reviewHeaders
+            {},
+            reviewCors
           );
           return;
         }
@@ -777,7 +1286,9 @@ export function createProxyServer(options = {}) {
           databaseError: dbInitError ? 'Database initialization failed.' : null,
           freshness,
           tmdbPreviewConfigured: Boolean(tmdbConnector?.isConfigured?.()?.configured),
-          reviewApiConfigured: Boolean(reviewAdminToken && matchingService),
+          authConfigured: Boolean(authService),
+          reviewApiConfigured: Boolean(authService && matchingService),
+          staticReviewTokenDeprecated: true,
           timestamp: new Date().toISOString(),
         });
         return;
@@ -1077,6 +1588,11 @@ export function createProxyServer(options = {}) {
       });
     }
   });
+
+  // Explicit HTTP timeouts to harden against slowloris / hung connections
+  server.headersTimeout = 15_000;
+  server.requestTimeout = 30_000;
+  server.keepAliveTimeout = 5_000;
 
   if (pool) {
     server.on('close', () => {

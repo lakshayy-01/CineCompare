@@ -52,6 +52,9 @@ jobs:
       - name: Run TMDB manual review API tests (mocked; no network)
         run: npm run test:tmdb-review-api
 
+      - name: Run Stage D1 admin auth & security tests (mocked; no network)
+        run: npm run test:auth
+
       - name: Production build (demo mode)
         run: npm run build
 

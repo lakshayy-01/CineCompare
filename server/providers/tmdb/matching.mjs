@@ -128,6 +128,10 @@ export function createTmdbMovieMatchReview({ pool } = {}) {
     decision,
     canonicalMovieId = null,
     reviewNote = null,
+    reviewedByUserId = null,
+    actor = null,
+    auditLog = null,
+    requestIpHash = null,
   } = {}) {
     if (typeof providerName !== 'string' || !providerName.trim()) {
       throw new TypeError('providerName is required.');
@@ -150,6 +154,9 @@ export function createTmdbMovieMatchReview({ pool } = {}) {
       throw new TypeError('reviewNote must be null or a string up to 500 characters.');
     }
 
+    const cleanProvider = providerName.trim();
+    const effectiveReviewerId = reviewedByUserId ?? actor?.id ?? null;
+
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
@@ -158,9 +165,28 @@ export function createTmdbMovieMatchReview({ pool } = {}) {
            FROM provider_movie_metadata
           WHERE provider_name = $1 AND external_id = $2
           FOR UPDATE`,
-        [providerName.trim(), externalId]
+        [cleanProvider, externalId]
       );
       if (!metadata.rows.length) throw new Error('Provider movie metadata was not found.');
+
+      let previousState = null;
+      if (auditLog && typeof auditLog.recordEvent === 'function') {
+        const existingReview = await client.query(
+          `SELECT canonical_movie_id, review_status, review_note, reviewed_by_user_id, reviewed_at
+             FROM provider_movie_match_reviews
+            WHERE provider_name = $1 AND external_id = $2
+            FOR UPDATE`,
+          [cleanProvider, externalId]
+        );
+        if (existingReview.rows[0]) {
+          previousState = {
+            reviewStatus: existingReview.rows[0].review_status,
+            canonicalMovieId: existingReview.rows[0].canonical_movie_id ?? null,
+            reviewNote: existingReview.rows[0].review_note ?? null,
+            reviewedByUserId: existingReview.rows[0].reviewed_by_user_id ?? null,
+          };
+        }
+      }
 
       if (decision === 'approve') {
         const canonical = await client.query(
@@ -174,21 +200,59 @@ export function createTmdbMovieMatchReview({ pool } = {}) {
       }
 
       const status = decision === 'approve' ? 'approved' : 'rejected';
+      const targetCanonicalId = decision === 'approve' ? canonicalMovieId : null;
       const saved = await client.query(
-        `INSERT INTO provider_movie_match_reviews
-           (provider_name, external_id, canonical_movie_id,
-            canonical_movie_data_source, review_status, review_note, reviewed_at)
-         VALUES ($1, $2, $3, 'provider', $4, $5, NOW())
-         ON CONFLICT (provider_name, external_id) DO UPDATE SET
-           canonical_movie_id = EXCLUDED.canonical_movie_id,
-           review_status = EXCLUDED.review_status,
-           review_note = EXCLUDED.review_note,
-           reviewed_at = NOW(),
-           updated_at = NOW()
-         RETURNING provider_name, external_id, canonical_movie_id,
-                   review_status, review_note, reviewed_at`,
-        [providerName.trim(), externalId, decision === 'approve' ? canonicalMovieId : null, status, reviewNote]
+        effectiveReviewerId
+          ? `INSERT INTO provider_movie_match_reviews
+               (provider_name, external_id, canonical_movie_id,
+                canonical_movie_data_source, review_status, review_note,
+                reviewed_by_user_id, reviewed_at)
+             VALUES ($1, $2, $3, 'provider', $4, $5, $6, NOW())
+             ON CONFLICT (provider_name, external_id) DO UPDATE SET
+               canonical_movie_id = EXCLUDED.canonical_movie_id,
+               review_status = EXCLUDED.review_status,
+               review_note = EXCLUDED.review_note,
+               reviewed_by_user_id = EXCLUDED.reviewed_by_user_id,
+               reviewed_at = NOW(),
+               updated_at = NOW()
+             RETURNING provider_name, external_id, canonical_movie_id,
+                       review_status, review_note, reviewed_by_user_id, reviewed_at`
+          : `INSERT INTO provider_movie_match_reviews
+               (provider_name, external_id, canonical_movie_id,
+                canonical_movie_data_source, review_status, review_note, reviewed_at)
+             VALUES ($1, $2, $3, 'provider', $4, $5, NOW())
+             ON CONFLICT (provider_name, external_id) DO UPDATE SET
+               canonical_movie_id = EXCLUDED.canonical_movie_id,
+               review_status = EXCLUDED.review_status,
+               review_note = EXCLUDED.review_note,
+               reviewed_at = NOW(),
+               updated_at = NOW()
+             RETURNING provider_name, external_id, canonical_movie_id,
+                       review_status, review_note, reviewed_at`,
+        effectiveReviewerId
+          ? [cleanProvider, externalId, targetCanonicalId, status, reviewNote, effectiveReviewerId]
+          : [cleanProvider, externalId, targetCanonicalId, status, reviewNote]
       );
+
+      if (auditLog && typeof auditLog.recordEvent === 'function') {
+        await auditLog.recordEvent({
+          client,
+          actor: actor ?? { id: effectiveReviewerId, email: 'unknown', role: 'reviewer' },
+          action: decision === 'approve' ? 'review.approved' : 'review.rejected',
+          targetType: 'provider_movie_metadata',
+          targetId: `${cleanProvider}:${externalId}`,
+          previousState,
+          newState: {
+            reviewStatus: status,
+            canonicalMovieId: targetCanonicalId,
+            reviewNote: reviewNote ?? null,
+            reviewedByUserId: effectiveReviewerId,
+          },
+          requestIpHash,
+          metadata: { providerName: cleanProvider, externalId },
+        });
+      }
+
       await client.query('COMMIT');
       return saved.rows[0];
     } catch (error) {

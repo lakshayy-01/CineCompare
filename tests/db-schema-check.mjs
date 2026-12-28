@@ -37,8 +37,8 @@ async function runStaticChecks(results, errors) {
   const migrationPrefixes = migrations.map((m) => m.version.split('_')[0]);
   const uniquePrefixes = new Set(migrationPrefixes);
   assert(
-    migrations.length >= 6,
-    `Expected >=6 SQL migrations (001..006), found ${migrations.length}`,
+    migrations.length >= 7,
+    `Expected >=7 SQL migrations (001..007), found ${migrations.length}`,
     errors
   );
   assert(
@@ -64,6 +64,10 @@ async function runStaticChecks(results, errors) {
   );
   const mig006Sql = fs.readFileSync(
     path.join(projectRoot, 'server/db/migrations/006_provider_metadata_nullability.sql'),
+    'utf8'
+  );
+  const mig007Sql = fs.readFileSync(
+    path.join(projectRoot, 'server/db/migrations/007_admin_auth_and_audit.sql'),
     'utf8'
   );
   const repoSource = fs.readFileSync(
@@ -174,6 +178,22 @@ async function runStaticChecks(results, errors) {
     errors
   );
   results.push({ label: 'DB Migration 006 Static', detail: 'Exact 8-label CBFC CHECK, nullable provider runtime/cert, demo NOT NULL guard, repository NULL safety & attribution JOIN' });
+
+  // Verify Migration 007 admin auth, hashed sessions, append-only audit log & reviewer attribution
+  assert(
+    mig007Sql.includes('CREATE TABLE IF NOT EXISTS admin_users') &&
+      mig007Sql.includes('CREATE TABLE IF NOT EXISTS admin_sessions') &&
+      mig007Sql.includes('CREATE TABLE IF NOT EXISTS admin_audit_logs') &&
+      mig007Sql.includes("role IN ('viewer', 'reviewer', 'admin')") &&
+      mig007Sql.includes('token_hash TEXT NOT NULL UNIQUE') &&
+      mig007Sql.includes('prevent_admin_audit_logs_mutation') &&
+      mig007Sql.includes('trg_admin_audit_logs_immutable') &&
+      mig007Sql.includes('ADD COLUMN IF NOT EXISTS reviewed_by_user_id UUID NULL') &&
+      !forbidden.test(mig007Sql),
+    'Migration 007 missing admin auth, hashed sessions, immutable audit trigger, or reviewer attribution',
+    errors
+  );
+  results.push({ label: 'DB Migration 007 Static', detail: 'admin_users, hashed admin_sessions, append-only admin_audit_logs trigger, reviewed_by_user_id FK' });
 
   // Verify client guards & SSL policy (no DB creds required)
   assert(resolveDbDataScope('demo') === 'demo' && resolveDbDataScope('provider') === 'provider', 'Scope parser failed', errors);
@@ -571,6 +591,36 @@ async function runLivePostgresTests(results, errors) {
       rejectedDemoNullMeta = true;
     }
     assert(rejectedDemoNullMeta, 'Demo movies must still reject NULL runtime/certification after Migration 006', errors);
+
+    // Confirm Migration 007 append-only trigger blocks UPDATE/DELETE on admin_audit_logs
+    const insertedAudit = await pool.query(
+      `INSERT INTO admin_audit_logs (actor_email, actor_role, action, metadata)
+       VALUES ('ci-check@example.com', 'system', 'user.created', '{"ci":true}'::jsonb)
+       RETURNING id`
+    );
+    const auditId = insertedAudit.rows[0].id;
+    let blockedAuditUpdate = false;
+    try {
+      await pool.query(`UPDATE admin_audit_logs SET actor_email = 'tampered@example.com' WHERE id = $1`, [auditId]);
+    } catch {
+      blockedAuditUpdate = true;
+    }
+    let blockedAuditDelete = false;
+    try {
+      await pool.query(`DELETE FROM admin_audit_logs WHERE id = $1`, [auditId]);
+    } catch {
+      blockedAuditDelete = true;
+    }
+    assert(
+      blockedAuditUpdate && blockedAuditDelete,
+      'Migration 007 trigger must reject UPDATE and DELETE on admin_audit_logs',
+      errors
+    );
+    assert(
+      !rerun.applied?.includes('007_admin_auth_and_audit.sql'),
+      'Migration 007 must only apply once and be skipped on subsequent runMigrations()',
+      errors
+    );
 
     // Clean up test provider rows
     await pool.query(`DELETE FROM showtimes WHERE data_source = 'provider' AND provider_name IN ('test-provider', 'test-provider-a', 'test-provider-b', 'test-provider-c')`);
