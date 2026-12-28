@@ -118,10 +118,10 @@ export function resolveCinemasForLocation(params: {
 
   return baseCinemas.map((cinema) => {
     const entries = showtimeMap[cinema.id] ?? [];
-    const lowestFinal =
-      entries.length > 0
-        ? Math.min(...entries.map((e) => e.slot.finalPayableInr))
-        : cinema.startingTotalInr;
+    const totals = entries
+      .map((e) => e.slot.finalPayableInr)
+      .filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+    const lowestFinal = totals.length > 0 ? Math.min(...totals) : cinema.startingTotalInr;
     return {
       ...cinema,
       startingTotalInr: lowestFinal,
@@ -213,10 +213,10 @@ export function generateDemoOffers(params: {
       const feeVariance = tpl.period === 'Morning' ? -6 : tpl.period === 'Evening' ? 6 : 0;
       const convenienceFeeInr = Math.max(
         10,
-        Math.round(cinema.avgConvenienceFeeInr + feeVariance + (seed % 7) - 3)
+        Math.round((cinema.avgConvenienceFeeInr ?? 20) + feeVariance + (seed % 7) - 3)
       );
       const pricing = calculateDemoPricing(basePriceInr, convenienceFeeInr);
-      const screenNumber = (seed % Math.max(1, cinema.screenCount)) + 1;
+      const screenNumber = (seed % Math.max(1, cinema.screenCount ?? 1)) + 1;
 
       let availability: AvailabilityStatus = 'available';
       let seatsNote = 'Sample: Plenty open';
@@ -245,7 +245,11 @@ export function generateDemoOffers(params: {
       };
     });
 
-    const lowestFinalInr = Math.min(...showtimes.map((s) => s.finalPayableInr));
+    const lowestFinalInr = Math.min(
+      ...showtimes
+        .map((s) => s.finalPayableInr)
+        .filter((v): v is number => typeof v === 'number' && Number.isFinite(v))
+    );
 
     return {
       id: `${movie.id}-${cinema.id}-${dateKey}-${activeLanguage}`,
@@ -370,10 +374,10 @@ export function getMovieLowestDemoTotal(
       const offers = generateDemoOffers({ movie, cityId: cid, dateKey, language: lang });
       for (const offer of offers) {
         for (const slot of offer.showtimes) {
-          if (slot.finalPayableInr < lowestFinalInr) {
+          if (slot.finalPayableInr !== null && slot.finalPayableInr < lowestFinalInr) {
             lowestFinalInr = slot.finalPayableInr;
           }
-          if (slot.basePriceInr < lowestBaseInr) {
+          if (slot.basePriceInr !== null && slot.basePriceInr < lowestBaseInr) {
             lowestBaseInr = slot.basePriceInr;
           }
         }
@@ -431,16 +435,20 @@ export function resolveCinemaById(
 export function buildDealsForCity(cityId: string, locality?: string): DealHighlight[] {
   const sourceMeta = createDemoSourceMeta();
   const cinemas = resolveCinemasForLocation({ cityId, locality });
-  const lowFeeCinema = [...cinemas].sort((a, b) => a.avgConvenienceFeeInr - b.avgConvenienceFeeInr)[0];
+  const lowFeeCinema = [...cinemas].sort(
+    (a, b) =>
+      (a.avgConvenienceFeeInr ?? Number.MAX_SAFE_INTEGER) -
+      (b.avgConvenienceFeeInr ?? Number.MAX_SAFE_INTEGER)
+  )[0];
   const premiumCinema = cinemas.find((c) => c.formats.includes('IMAX')) ?? cinemas[0];
   const secondCinema = cinemas[1] ?? cinemas[0];
 
   const morningPricing = calculateDemoPricing(
     185,
-    Math.max(10, lowFeeCinema.avgConvenienceFeeInr - 4)
+    Math.max(10, (lowFeeCinema.avgConvenienceFeeInr ?? 14) - 4)
   );
-  const atmosPricing = calculateDemoPricing(225, secondCinema.avgConvenienceFeeInr);
-  const imaxPricing = calculateDemoPricing(345, premiumCinema.avgConvenienceFeeInr);
+  const atmosPricing = calculateDemoPricing(225, secondCinema.avgConvenienceFeeInr ?? 20);
+  const imaxPricing = calculateDemoPricing(345, premiumCinema.avgConvenienceFeeInr ?? 30);
 
   return [
     {

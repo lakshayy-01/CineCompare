@@ -12,6 +12,7 @@ import {
 import type { CinemaDiscoveryItem } from '../../types/cinecompare';
 import { useWatchlist } from '../../context/WatchlistContext';
 import { formatInr } from '../../utils/format';
+import { SourceAttribution } from '../ui/SourceAttribution';
 
 interface CinemaCardProps {
   item: CinemaDiscoveryItem;
@@ -23,6 +24,8 @@ export function CinemaCard({ item, index = 0 }: CinemaCardProps) {
   const { cinema, cityName, displayAddress, matchingMovies, matchingShowtimeCount, lowestFinalPriceInr } =
     item;
   const saved = isCinemaSaved(cinema.id);
+  const isDemo = cinema.sourceMeta?.isDemo ?? cinema.isDemo;
+  const isStale = cinema.sourceMeta?.isStale === true;
 
   return (
     <motion.article
@@ -38,8 +41,13 @@ export function CinemaCard({ item, index = 0 }: CinemaCardProps) {
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-1.5">
           <span className="rounded-full border border-[#D4AF5F]/30 bg-[#D4AF5F]/[0.08] px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-[0.14em] text-[#F0D59B]">
-            DEMO DATA
+            {isDemo ? 'DEMO DATA' : cinema.sourceMeta?.providerName ?? 'PROVIDER DATA'}
           </span>
+          {!isDemo && isStale && (
+            <span className="rounded-full border border-amber-400/35 bg-amber-400/12 px-2.5 py-0.5 text-[10px] font-semibold text-[#FDE68A]">
+              Stale data
+            </span>
+          )}
           {cinema.isInSelectedLocality && (
             <span className="rounded-full border border-emerald-400/30 bg-emerald-400/10 px-2.5 py-0.5 text-[10px] font-semibold text-[#6EE7B7]">
               In {cinema.area}
@@ -138,21 +146,25 @@ export function CinemaCard({ item, index = 0 }: CinemaCardProps) {
       <div className="mt-auto flex items-end justify-between border-t border-white/[0.07] pt-5">
         <div>
           <p className="text-[10px] uppercase tracking-[0.14em] text-[#7D87A0]">
-            Avg. demo fee
+            {isDemo ? 'Avg. demo fee' : 'Avg. fee'}
           </p>
           <p className="tabular-nums text-sm font-semibold text-[#C8D0E3]">
-            +{formatInr(cinema.avgConvenienceFeeInr)} + tax
+            {cinema.avgConvenienceFeeInr !== null
+              ? `+${formatInr(cinema.avgConvenienceFeeInr)} + tax`
+              : 'Not provided'}
           </p>
         </div>
         <div className="text-right">
           <p className="text-[10px] uppercase tracking-[0.14em] text-[#7D87A0]">
-            Demo total from
+            {isDemo ? 'Demo total from' : 'Total from'}
           </p>
           <p className="tabular-nums text-xl font-bold text-gold-gradient">
             {lowestFinalPriceInr !== null ? formatInr(lowestFinalPriceInr) : '—'}
           </p>
         </div>
       </div>
+
+      {!isDemo && <SourceAttribution sourceMeta={cinema.sourceMeta} className="mt-3" />}
 
       {/* Actions */}
       <div className="mt-4 grid grid-cols-2 gap-2.5">

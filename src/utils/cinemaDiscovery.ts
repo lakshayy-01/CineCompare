@@ -77,6 +77,8 @@ export function toComparisonItem(entry: CinemaShowtimeEntry): SelectedComparison
     distanceKm: entry.cinema.distanceKm,
     dateKey: entry.dateKey,
     slot: entry.slot,
+    isDemo: entry.sourceMeta?.isDemo ?? entry.cinema.isDemo,
+    sourceMeta: entry.sourceMeta,
   };
 }
 
@@ -150,10 +152,11 @@ export function buildCinemaDiscoveryItems(params: {
 
     const uniqueMovieIds = new Set(matchingEntries.map((e) => e.movie.id));
     const matchingMovies = cityMovies.filter((m) => uniqueMovieIds.has(m.id));
+    const numericFinals = matchingEntries
+      .map((e) => e.slot.finalPayableInr)
+      .filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
     const lowestFinalPriceInr =
-      matchingEntries.length > 0
-        ? Math.min(...matchingEntries.map((e) => e.slot.finalPayableInr))
-        : null;
+      numericFinals.length > 0 ? Math.min(...numericFinals) : null;
 
     items.push({
       cinema,

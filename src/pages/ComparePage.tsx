@@ -21,6 +21,7 @@ import {
 import { PageTransition } from '../components/layout/PageTransition';
 import { AvailabilityBadge } from '../components/compare/AvailabilityBadge';
 import { DetectedLocationBanner } from '../components/ui/DetectedLocationBanner';
+import { SourceAttribution } from '../components/ui/SourceAttribution';
 import { useCompare } from '../context/CompareContext';
 import { useLocation } from '../context/LocationContext';
 import { activeAdapter } from '../services/adapterFactory';
@@ -30,12 +31,13 @@ import {
   hydrateSharedComparisonItems,
   parseCompareShareParams,
 } from '../utils/compareShare';
-import { formatInr } from '../utils/format';
+import { formatDistanceKm, formatInr } from '../utils/format';
 import {
-  calculateGroupDemoPricing,
+  resolveSlotPricing,
   MAX_TICKET_QUANTITY,
   MIN_TICKET_QUANTITY,
 } from '../utils/pricing';
+import { resolveIsDemo } from '../utils/source';
 
 type CompareViewMode = 'cards' | 'matrix';
 
@@ -126,24 +128,52 @@ export function ComparePage() {
 
   const enrichedItems = useMemo(
     () =>
-      items.map((item) => ({
-        item,
-        pricing: calculateGroupDemoPricing(
-          item.slot.basePriceInr,
-          item.slot.convenienceFeeInr,
-          ticketCount
-        ),
-      })),
+      items.map((item) => {
+        const itemIsDemo = resolveIsDemo(item);
+        return {
+          item,
+          itemIsDemo,
+          pricing: resolveSlotPricing(item.slot, ticketCount, itemIsDemo),
+        };
+      }),
     [items, ticketCount]
   );
 
+  const hasDemoItems = enrichedItems.some((e) => e.itemIsDemo);
+  const hasProviderItems = enrichedItems.some((e) => !e.itemIsDemo);
+  const compareModeLabel =
+    hasProviderItems && hasDemoItems
+      ? 'MIXED SOURCES'
+      : hasProviderItems
+        ? 'PROVIDER DATA'
+        : 'DEMO DATA';
+
   const stats = useMemo(() => {
     if (enrichedItems.length === 0) return null;
-    const minPerTicket = Math.min(...enrichedItems.map((e) => e.pricing.perTicket.finalPayableInr));
-    const maxPerTicket = Math.max(...enrichedItems.map((e) => e.pricing.perTicket.finalPayableInr));
-    const minGroupTotal = Math.min(...enrichedItems.map((e) => e.pricing.finalPayableTotalInr));
-    const maxGroupTotal = Math.max(...enrichedItems.map((e) => e.pricing.finalPayableTotalInr));
-    const minDistance = Math.min(...enrichedItems.map((e) => e.item.distanceKm));
+    const perTickets = enrichedItems
+      .map((e) => e.pricing.perTicket.finalPayableInr)
+      .filter((v): v is number => v !== null);
+    const groupTotals = enrichedItems
+      .map((e) => e.pricing.finalPayableTotalInr)
+      .filter((v): v is number => v !== null);
+    const distances = enrichedItems
+      .map((e) => e.item.distanceKm)
+      .filter((d): d is number => typeof d === 'number' && Number.isFinite(d) && d >= 0);
+    const minDistance = distances.length > 0 ? Math.min(...distances) : null;
+    if (perTickets.length === 0 || groupTotals.length === 0) {
+      return {
+        minPerTicket: null as number | null,
+        maxPerTicket: null as number | null,
+        minGroupTotal: null as number | null,
+        maxGroupTotal: null as number | null,
+        maxGroupSavings: null as number | null,
+        minDistance,
+      };
+    }
+    const minPerTicket = Math.min(...perTickets);
+    const maxPerTicket = Math.max(...perTickets);
+    const minGroupTotal = Math.min(...groupTotals);
+    const maxGroupTotal = Math.max(...groupTotals);
     return {
       minPerTicket,
       maxPerTicket,
@@ -177,14 +207,17 @@ export function ComparePage() {
         <div className="flex flex-col justify-between gap-4 border-b border-white/[0.07] pb-8 lg:flex-row lg:items-end">
           <div>
             <p className="text-[11px] font-semibold uppercase tracking-[0.22em] text-[#D4AF5F]">
-              Side-by-Side Matrix · DEMO DATA
+              Side-by-Side Matrix · {compareModeLabel}
             </p>
             <h1 className="mt-2 font-display text-4xl font-semibold tracking-tight text-[#F5F6FA] sm:text-5xl">
               Compare Tickets
             </h1>
             <p className="mt-2 max-w-xl text-sm text-[#9AA4BC]">
-              Weigh up to 4 illustrative showtimes by per-ticket and group totals, fees, demo
-              taxes, and distance. Saved locally on this device. Active preview:{' '}
+              {hasProviderItems && !hasDemoItems
+                ? 'Weigh up to 4 showtimes using provider-supplied pricing, fees, and distance with no demo GST applied. Saved locally on this device. Active location: '
+                : hasProviderItems && hasDemoItems
+                  ? 'Weigh up to 4 showtimes from mixed sources — demo items use illustrative 18% demo GST while provider items display exact supplied pricing only. Saved locally on this device. Active location: '
+                  : 'Weigh up to 4 illustrative showtimes by per-ticket and group totals, fees, demo taxes, and distance. Saved locally on this device. Active preview: '}
               <button
                 type="button"
                 onClick={openLocationModal}
@@ -333,9 +366,27 @@ export function ComparePage() {
           <div className="flex items-start gap-2.5 rounded-2xl border border-[#D4AF5F]/20 bg-[#D4AF5F]/[0.05] px-4 py-2.5 text-xs text-[#CFC6B0]">
             <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#D4AF5F]" />
             <span>
-              <strong className="text-[#F0D59B]">DEMO DATA:</strong> All prices, fees, 18% demo
-              GST on fees, and <strong>Demo Schedule Labels</strong> are illustrative samples — not
-              live seat availability, bookings, payments, or cinema partnerships.
+              {hasProviderItems && !hasDemoItems ? (
+                <>
+                  <strong className="text-[#F0D59B]">PROVIDER DATA:</strong> Prices, fees, taxes,
+                  and schedule status come from configured provider feeds with no demo GST applied.
+                  Missing pricing remains &ldquo;Not provided&rdquo;. No booking or payment occurs
+                  on CineCompare.
+                </>
+              ) : hasProviderItems && hasDemoItems ? (
+                <>
+                  <strong className="text-[#F0D59B]">MIXED SOURCES:</strong> Demo entries apply
+                  illustrative 18% demo GST on fees and carry{' '}
+                  <strong>Demo Schedule Labels</strong>. Provider entries display only exact
+                  supplied values with no demo GST applied.
+                </>
+              ) : (
+                <>
+                  <strong className="text-[#F0D59B]">DEMO DATA:</strong> All prices, fees, 18% demo
+                  GST on fees, and <strong>Demo Schedule Labels</strong> are illustrative samples —
+                  not live seat availability, bookings, payments, or cinema partnerships.
+                </>
+              )}
             </span>
           </div>
         </div>
@@ -377,11 +428,11 @@ export function ComparePage() {
         ) : (
           <>
             {/* Group Summary Banner */}
-            {stats && enrichedItems.length >= 2 && (
+            {stats && enrichedItems.length >= 2 && stats.minGroupTotal !== null && (
               <div className="mt-8 grid gap-4 rounded-2xl border border-[#D4AF5F]/25 bg-gradient-to-r from-[#111830] via-[#0B1122] to-[#0A0F1D] p-5 sm:grid-cols-3">
                 <div>
                   <p className="text-[10.5px] font-semibold uppercase tracking-[0.16em] text-[#9AA4BC]">
-                    Lowest Per-Ticket (Demo)
+                    Lowest Per-Ticket
                   </p>
                   <p className="mt-1 tabular-nums font-display text-2xl font-semibold text-[#F5F6FA]">
                     {formatInr(stats.minPerTicket)}
@@ -400,7 +451,9 @@ export function ComparePage() {
                     Max Savings ({ticketCount} {ticketCount === 1 ? 'Ticket' : 'Tickets'})
                   </p>
                   <p className="mt-1 tabular-nums font-display text-2xl font-semibold text-[#6EE7B7]">
-                    {stats.maxGroupSavings > 0 ? `Save ${formatInr(stats.maxGroupSavings)}` : 'Tie'}
+                    {stats.maxGroupSavings !== null && stats.maxGroupSavings > 0
+                      ? `Save ${formatInr(stats.maxGroupSavings)}`
+                      : 'Tie'}
                   </p>
                 </div>
               </div>
@@ -409,10 +462,24 @@ export function ComparePage() {
             {viewMode === 'cards' ? (
               <div className="mt-8 grid gap-6 md:grid-cols-2 xl:grid-cols-4">
                 <AnimatePresence mode="popLayout">
-                  {enrichedItems.map(({ item, pricing }) => {
-                    const isCheapest = stats && pricing.finalPayableTotalInr === stats.minGroupTotal;
-                    const isNearest = stats && item.distanceKm === stats.minDistance;
-                    const groupDiff = stats ? pricing.finalPayableTotalInr - stats.minGroupTotal : 0;
+                  {enrichedItems.map(({ item, itemIsDemo, pricing }) => {
+                    const isCheapest =
+                      stats !== null &&
+                      stats.minGroupTotal !== null &&
+                      pricing.finalPayableTotalInr !== null &&
+                      pricing.finalPayableTotalInr === stats.minGroupTotal;
+                    const isNearest =
+                      stats !== null &&
+                      stats.minDistance !== null &&
+                      Number.isFinite(item.distanceKm) &&
+                      item.distanceKm === stats.minDistance;
+                    const distanceLabel = formatDistanceKm(item.distanceKm);
+                    const groupDiff =
+                      stats !== null &&
+                      stats.minGroupTotal !== null &&
+                      pricing.finalPayableTotalInr !== null
+                        ? pricing.finalPayableTotalInr - stats.minGroupTotal
+                        : null;
 
                     return (
                       <motion.article
@@ -485,8 +552,12 @@ export function ComparePage() {
                           </Link>
                           <p className="mt-1 inline-flex items-center gap-1.5 text-xs text-[#9AA4BC]">
                             <MapPin className="h-3.5 w-3.5 text-[#D4AF5F]" />
-                            {item.cinemaArea} ·{' '}
-                            <span className="tabular-nums">{item.distanceKm.toFixed(1)} km</span>
+                            {item.cinemaArea}
+                            {distanceLabel ? (
+                              <>
+                                {' '}· <span className="tabular-nums">{distanceLabel}</span>
+                              </>
+                            ) : null}
                           </p>
                           <p className="mt-2 tabular-nums text-xs font-medium text-[#D2D8E6]">
                             {item.slot.time} · {item.slot.screenLabel ?? item.slot.seatTier}
@@ -496,7 +567,7 @@ export function ComparePage() {
                         {/* Per-ticket Breakdown */}
                         <div className="mt-5 space-y-1.5 rounded-2xl border border-white/[0.07] bg-[#080C18]/80 p-4 text-xs">
                           <p className="mb-2 text-[10px] font-semibold uppercase tracking-[0.14em] text-[#8E98B2]">
-                            Per Ticket (Demo)
+                            {itemIsDemo ? 'Per Ticket (Demo)' : 'Per Ticket'}
                           </p>
                           <div className="flex justify-between text-[#9AA4BC]">
                             <span>Base Ticket</span>
@@ -507,13 +578,21 @@ export function ComparePage() {
                           <div className="flex justify-between text-[#9AA4BC]">
                             <span>Convenience Fee</span>
                             <span className="tabular-nums text-[#F5F6FA]">
-                              +{formatInr(pricing.perTicket.convenienceFeeInr)}
+                              {pricing.perTicket.convenienceFeeInr !== null
+                                ? `+${formatInr(pricing.perTicket.convenienceFeeInr)}`
+                                : 'Not provided'}
                             </span>
                           </div>
                           <div className="flex justify-between text-[#9AA4BC]">
-                            <span>Demo Tax ({pricing.perTicket.taxRatePercent}% on fee)</span>
+                            <span>
+                              {itemIsDemo && pricing.perTicket.taxRatePercent !== null
+                                ? `Demo Tax (${pricing.perTicket.taxRatePercent}% on fee)`
+                                : 'Taxes'}
+                            </span>
                             <span className="tabular-nums text-[#F5F6FA]">
-                              +{formatInr(pricing.perTicket.taxesInr)}
+                              {pricing.perTicket.taxesInr !== null
+                                ? `+${formatInr(pricing.perTicket.taxesInr)}`
+                                : 'Not provided'}
                             </span>
                           </div>
                           <div className="flex items-baseline justify-between border-t border-white/[0.08] pt-2.5">
@@ -528,7 +607,7 @@ export function ComparePage() {
                             <p className="mb-1 text-[10px] font-semibold uppercase tracking-[0.14em] text-[#D4AF5F]">
                               Group Total ({ticketCount} {ticketCount === 1 ? 'Ticket' : 'Tickets'})
                             </p>
-                            {ticketCount > 1 && (
+                            {ticketCount > 1 && pricing.finalPayableTotalInr !== null && (
                               <p className="tabular-nums text-[10.5px] text-[#8E98B2]">
                                 {formatInr(pricing.baseTotalInr)} base +{' '}
                                 {formatInr(pricing.convenienceFeeTotalInr)} fee +{' '}
@@ -542,9 +621,13 @@ export function ComparePage() {
                               </span>
                             </div>
                             <p className="pt-1 text-right text-[10.5px] text-[#8E98B2]">
-                              {groupDiff === 0
-                                ? 'Lowest demo total in your list'
-                                : `+${formatInr(groupDiff)} vs lowest demo option`}
+                              {groupDiff === null
+                                ? (pricing.perTicket.feeSourceNote ?? 'Full pricing unavailable')
+                                : groupDiff === 0
+                                  ? itemIsDemo
+                                    ? 'Lowest demo total in your list'
+                                    : 'Lowest total in your list'
+                                  : `+${formatInr(groupDiff)} vs lowest ${itemIsDemo ? 'demo ' : ''}option`}
                             </p>
                           </div>
                         </div>
@@ -556,9 +639,12 @@ export function ComparePage() {
                               className="h-full bg-gold-gradient"
                               style={{
                                 width: `${
-                                  stats
+                                  stats &&
+                                  stats.maxGroupTotal !== null &&
+                                  stats.maxGroupTotal > 0 &&
+                                  pricing.finalPayableTotalInr !== null
                                     ? (pricing.finalPayableTotalInr / stats.maxGroupTotal) * 100
-                                    : 100
+                                    : 0
                                 }%`,
                               }}
                             />
@@ -567,12 +653,25 @@ export function ComparePage() {
 
                         <div className="mt-4 space-y-1">
                           <p className="text-[10px] uppercase tracking-[0.14em] text-[#7D87A0]">
-                            Demo Schedule Label
+                            {itemIsDemo ? 'Demo Schedule Label' : 'Schedule Status'}
                           </p>
                           <div className="flex items-center justify-between gap-2">
-                            <AvailabilityBadge status={item.slot.availability} compact />
-                            <span className="text-[10.5px] text-[#7D87A0]">Illustrative only</span>
+                            <AvailabilityBadge
+                              status={item.slot.availability}
+                              compact
+                              isDemo={itemIsDemo}
+                            />
+                            <span className="text-[10.5px] text-[#7D87A0]">
+                              {itemIsDemo
+                                ? 'Illustrative only'
+                                : item.sourceMeta?.isStale
+                                  ? 'Stale data'
+                                  : item.sourceMeta?.providerName ?? 'Provider data'}
+                            </span>
                           </div>
+                          {!itemIsDemo && (
+                            <SourceAttribution sourceMeta={item.sourceMeta} className="pt-1" />
+                          )}
                         </div>
 
                         <button
@@ -580,7 +679,7 @@ export function ComparePage() {
                           onClick={() => openSummaryDrawer(item)}
                           className="bg-gold-gradient mt-5 w-full rounded-full py-2.5 text-xs font-semibold text-[#080A12] transition"
                         >
-                          Inspect Breakdown (Demo)
+                          {itemIsDemo ? 'Inspect Breakdown (Demo)' : 'Inspect Breakdown'}
                         </button>
                       </motion.article>
                     );
@@ -596,9 +695,12 @@ export function ComparePage() {
                       <th className="w-48 px-5 py-4 text-[11px] font-semibold uppercase tracking-[0.14em] text-[#8E98B2]">
                         Comparison Factor
                       </th>
-                      {enrichedItems.map(({ item, pricing }) => {
+                      {enrichedItems.map(({ item, itemIsDemo, pricing }) => {
                         const isCheapest =
-                          stats && pricing.finalPayableTotalInr === stats.minGroupTotal;
+                          stats !== null &&
+                          stats.minGroupTotal !== null &&
+                          pricing.finalPayableTotalInr !== null &&
+                          pricing.finalPayableTotalInr === stats.minGroupTotal;
                         return (
                           <th key={item.key} className="px-5 py-4 align-top">
                             <div className="flex items-start justify-between gap-2">
@@ -606,7 +708,7 @@ export function ComparePage() {
                                 {isCheapest && (
                                   <span className="mb-1.5 inline-flex items-center gap-1 rounded-full bg-gold-gradient px-2 py-0.5 text-[9.5px] font-bold uppercase tracking-wider text-[#080A12]">
                                     <Award className="h-2.5 w-2.5" />
-                                    Lowest Demo
+                                    {itemIsDemo ? 'Lowest Demo' : 'Lowest Total'}
                                   </span>
                                 )}
                                 <Link
@@ -637,12 +739,19 @@ export function ComparePage() {
                   <tbody className="divide-y divide-white/[0.06] text-xs">
                     <tr>
                       <td className="px-5 py-3.5 font-medium text-[#9AA4BC]">Area &amp; Distance</td>
-                      {enrichedItems.map(({ item }) => (
-                        <td key={item.key} className="px-5 py-3.5 text-[#E2E7F2]">
-                          {item.cinemaArea} ·{' '}
-                          <span className="tabular-nums">{item.distanceKm.toFixed(1)} km</span>
-                        </td>
-                      ))}
+                      {enrichedItems.map(({ item }) => {
+                        const distLabel = formatDistanceKm(item.distanceKm);
+                        return (
+                          <td key={item.key} className="px-5 py-3.5 text-[#E2E7F2]">
+                            {item.cinemaArea}
+                            {distLabel ? (
+                              <>
+                                {' '}· <span className="tabular-nums">{distLabel}</span>
+                              </>
+                            ) : null}
+                          </td>
+                        );
+                      })}
                     </tr>
                     <tr>
                       <td className="px-5 py-3.5 font-medium text-[#9AA4BC]">
@@ -670,23 +779,31 @@ export function ComparePage() {
                       </td>
                       {enrichedItems.map(({ item, pricing }) => (
                         <td key={item.key} className="tabular-nums px-5 py-3.5 text-[#C6CDE0]">
-                          +{formatInr(pricing.perTicket.convenienceFeeInr)}
+                          {pricing.perTicket.convenienceFeeInr !== null
+                            ? `+${formatInr(pricing.perTicket.convenienceFeeInr)}`
+                            : 'Not provided'}
                         </td>
                       ))}
                     </tr>
                     <tr>
                       <td className="px-5 py-3.5 font-medium text-[#9AA4BC]">
-                        Demo Tax (18% on fee)
+                        Tax (per ticket)
                       </td>
-                      {enrichedItems.map(({ item, pricing }) => (
+                      {enrichedItems.map(({ item, itemIsDemo, pricing }) => (
                         <td key={item.key} className="tabular-nums px-5 py-3.5 text-[#C6CDE0]">
-                          +{formatInr(pricing.perTicket.taxesInr)}
+                          {pricing.perTicket.taxesInr !== null
+                            ? `+${formatInr(pricing.perTicket.taxesInr)}${
+                                itemIsDemo && pricing.perTicket.taxRatePercent !== null
+                                  ? ` (${pricing.perTicket.taxRatePercent}% demo)`
+                                  : ''
+                              }`
+                            : 'Not provided'}
                         </td>
                       ))}
                     </tr>
                     <tr className="bg-white/[0.02]">
                       <td className="px-5 py-3.5 font-semibold text-[#E2E7F2]">
-                        Per-Ticket Final (Demo)
+                        Per-Ticket Final
                       </td>
                       {enrichedItems.map(({ item, pricing }) => (
                         <td
@@ -701,19 +818,28 @@ export function ComparePage() {
                       <td className="px-5 py-4 font-semibold text-[#F0D59B]">
                         Group Total ({ticketCount} {ticketCount === 1 ? 'Ticket' : 'Tickets'})
                       </td>
-                      {enrichedItems.map(({ item, pricing }) => {
-                        const diff = stats ? pricing.finalPayableTotalInr - stats.minGroupTotal : 0;
+                      {enrichedItems.map(({ item, itemIsDemo, pricing }) => {
+                        const diff =
+                          stats !== null &&
+                          stats.minGroupTotal !== null &&
+                          pricing.finalPayableTotalInr !== null
+                            ? pricing.finalPayableTotalInr - stats.minGroupTotal
+                            : null;
                         return (
                           <td key={item.key} className="px-5 py-4">
                             <span className="tabular-nums font-display text-2xl font-semibold text-gold-gradient">
                               {formatInr(pricing.finalPayableTotalInr)}
                             </span>
                             <p className="mt-0.5 text-[10.5px] text-[#9AA4BC]">
-                              {ticketCount > 1
-                                ? `${formatInr(pricing.baseTotalInr)} + ${formatInr(pricing.convenienceFeeTotalInr)} + ${formatInr(pricing.taxesTotalInr)}`
-                                : diff === 0
-                                  ? 'Lowest demo total'
-                                  : `+${formatInr(diff)} vs lowest`}
+                              {diff === null
+                                ? (pricing.perTicket.feeSourceNote ?? 'Full pricing unavailable')
+                                : ticketCount > 1
+                                  ? `${formatInr(pricing.baseTotalInr)} + ${formatInr(pricing.convenienceFeeTotalInr)} + ${formatInr(pricing.taxesTotalInr)}`
+                                  : diff === 0
+                                    ? itemIsDemo
+                                      ? 'Lowest demo total'
+                                      : 'Lowest total'
+                                    : `+${formatInr(diff)} vs lowest`}
                             </p>
                           </td>
                         );
@@ -721,11 +847,15 @@ export function ComparePage() {
                     </tr>
                     <tr>
                       <td className="px-5 py-3.5 font-medium text-[#9AA4BC]">
-                        Demo Schedule Label
+                        Schedule Status
                       </td>
-                      {enrichedItems.map(({ item }) => (
+                      {enrichedItems.map(({ item, itemIsDemo }) => (
                         <td key={item.key} className="px-5 py-3.5">
-                          <AvailabilityBadge status={item.slot.availability} compact />
+                          <AvailabilityBadge
+                            status={item.slot.availability}
+                            compact
+                            isDemo={itemIsDemo}
+                          />
                         </td>
                       ))}
                     </tr>

@@ -255,9 +255,86 @@ async function main() {
   assert(badSumThrew, 'Mismatched finalPayablePaise must throw ValidationError', errors);
 
   const fmt = normalizeFormat('IMAX 3D');
+  const fmt3d = normalizeFormat('3D');
+  const fmtScreenX = normalizeFormat('ScreenX');
+  const fmtOnyx = normalizeFormat('Samsung Onyx');
+  const fmtIce = normalizeFormat('ICE Theater');
   const fmtUnknown = normalizeFormat('Mystery Screen 9000');
-  assert(fmt.format === 'IMAX' && fmt.rawFormat === 'IMAX 3D', 'IMAX 3D normalization failed', errors);
+  assert(fmt.format === '3D IMAX' && fmt.rawFormat === 'IMAX 3D' && fmt.warning === null, 'IMAX 3D normalization must yield 3D IMAX without warning', errors);
+  assert(fmt3d.format === '3D' && fmt3d.rawFormat === '3D' && fmt3d.warning === null, '3D must be preserved as 3D, never mapped to 2D', errors);
+  assert(fmtScreenX.format === 'ScreenX' && fmtOnyx.format === 'Onyx' && fmtIce.format === 'ICE', 'ScreenX/Onyx/ICE formats must be preserved', errors);
   assert(fmtUnknown.format === '2D' && fmtUnknown.rawFormat === 'Mystery Screen 9000' && Boolean(fmtUnknown.warning), 'Unknown format warning/rawFormat failed', errors);
+
+  // Provider availability honesty: missing/unrecognized -> 'unknown', 'sold_out' preserved
+  const providerMissingAvail = normalizeShowtimeRecord(
+    {
+      externalId: 'p-avail-1',
+      cityKey: 'delhi',
+      movieKey: 'kaveri-gold',
+      cinemaKey: 'del-cp-regal',
+      language: 'Tamil',
+      startsAt: '2026-12-21T14:00:00Z',
+      format: '3D',
+      pricing: { basePricePaise: 25000 },
+    },
+    { providerName: 'partner-x', dataSource: 'provider' }
+  );
+  assert(
+    providerMissingAvail.record.availability === 'unknown' &&
+      providerMissingAvail.record.format === '3D' &&
+      providerMissingAvail.record.pricingCompleteness === 'base_only',
+    'Provider missing availability must default to "unknown" and preserve "3D"',
+    errors
+  );
+
+  const providerSoldOut = normalizeShowtimeRecord(
+    {
+      externalId: 'p-avail-2',
+      cityKey: 'delhi',
+      movieKey: 'kaveri-gold',
+      cinemaKey: 'del-cp-regal',
+      language: 'Tamil',
+      startsAt: '2026-12-21T14:00:00Z',
+      availability: 'sold_out',
+      pricing: { basePricePaise: 25000 },
+    },
+    { providerName: 'partner-x', dataSource: 'provider' }
+  );
+  assert(providerSoldOut.record.availability === 'sold_out', 'sold_out availability must be preserved verbatim', errors);
+
+  const providerUnknownAvail = normalizeShowtimeRecord(
+    {
+      externalId: 'p-avail-3',
+      cityKey: 'delhi',
+      movieKey: 'kaveri-gold',
+      cinemaKey: 'del-cp-regal',
+      language: 'Tamil',
+      startsAt: '2026-12-21T14:00:00Z',
+      availability: 'almost_maybe_full',
+      pricing: { basePricePaise: 25000 },
+    },
+    { providerName: 'partner-x', dataSource: 'provider' }
+  );
+  assert(
+    providerUnknownAvail.record.availability === 'unknown' &&
+      providerUnknownAvail.warnings.some((w) => w.includes('almost_maybe_full')),
+    'Unrecognized provider availability must map to "unknown" with warning',
+    errors
+  );
+
+  const demoDefaultAvail = normalizeShowtimeRecord(
+    {
+      externalId: 'd-avail-1',
+      cityKey: 'delhi',
+      movieKey: 'kaveri-gold',
+      cinemaKey: 'del-cp-regal',
+      language: 'Tamil',
+      startsAt: '2026-12-21T14:00:00Z',
+      pricing: { basePricePaise: 20000, convenienceFeePaise: 2000, taxPaise: 360 },
+    },
+    { providerName: 'demo', dataSource: 'demo' }
+  );
+  assert(demoDefaultAvail.record.availability === 'available', 'Demo default availability must remain "available"', errors);
 
   let demoIncompleteThrew = false;
   try {

@@ -1,8 +1,35 @@
 import type { Coordinates } from '../utils/distance';
 
-export type AvailabilityStatus = 'available' | 'filling_fast' | 'limited';
+export type AvailabilityStatus =
+  | 'available'
+  | 'filling_fast'
+  | 'limited'
+  | 'sold_out'
+  | 'unknown';
 
-export type ScreenFormat = '2D' | 'IMAX' | 'Dolby Atmos' | '4DX' | 'Laser' | 'Gold Class';
+export type ScreenFormat =
+  | '2D'
+  | '3D'
+  | 'IMAX'
+  | '3D IMAX'
+  | 'Dolby Atmos'
+  | '4DX'
+  | 'Laser'
+  | 'Gold Class'
+  | 'ScreenX'
+  | 'Onyx'
+  | 'ICE';
+
+/** Exact verified Indian CBFC certification labels allowed verbatim without normalization. */
+export type MovieCertification =
+  | 'U'
+  | 'UA'
+  | 'U/A'
+  | 'UA 7+'
+  | 'UA 13+'
+  | 'UA 16+'
+  | 'A'
+  | 'S';
 
 export interface LocalityOption {
   name: string;
@@ -88,10 +115,12 @@ export interface Movie {
   genres: string[];
   languages: string[];
   primaryLanguage: string;
-  /** Nullable for upcoming releases where demo rating data is not yet available. */
+  /** Nullable for upcoming releases or provider records missing verified ratings. */
   rating: number | null;
-  certification: 'U' | 'UA 13+' | 'UA 16+' | 'A';
-  durationMinutes: number;
+  /** Exact verified Indian CBFC label, or null when missing/unverified. */
+  certification: MovieCertification | null;
+  /** Runtime in minutes, or null when missing from provider metadata. */
+  durationMinutes: number | null;
   releaseYear: number;
   releaseDate: string; // ISO YYYY-MM-DD
   releaseDateLabel: string;
@@ -133,11 +162,11 @@ export interface Cinema {
   isInSelectedLocality?: boolean;
   formats: ScreenFormat[];
   amenities: string[];
-  rating: number;
+  rating: number | null;
   baseFeeNote: string;
-  startingTotalInr: number;
-  avgConvenienceFeeInr: number;
-  screenCount: number;
+  startingTotalInr: number | null;
+  avgConvenienceFeeInr: number | null;
+  screenCount: number | null;
   isDemo: boolean;
   sourceMeta?: SourceMeta;
 }
@@ -151,10 +180,10 @@ export interface ShowtimeSlot {
   format: ScreenFormat;
   screenLabel?: string;
   seatTier: 'Classic' | 'Prime' | 'Executive' | 'Recliner';
-  basePriceInr: number;
-  convenienceFeeInr: number;
-  taxesInr: number;
-  finalPayableInr: number;
+  basePriceInr: number | null;
+  convenienceFeeInr: number | null;
+  taxesInr: number | null;
+  finalPayableInr: number | null;
   availability: AvailabilityStatus;
   seatsNote: string;
   providerName?: string;
@@ -213,7 +242,7 @@ export interface ShowtimeOffer {
   distanceOriginLabel?: string;
   isInSelectedLocality?: boolean;
   showtimes: ShowtimeSlot[];
-  lowestFinalInr: number;
+  lowestFinalInr: number | null;
   providerName?: string;
   pricingCompleteness?: PricingCompleteness;
   isDemo: boolean;
@@ -234,6 +263,8 @@ export interface SelectedComparisonItem {
   distanceKm: number;
   dateKey: string;
   slot: ShowtimeSlot;
+  isDemo?: boolean;
+  sourceMeta?: SourceMeta;
 }
 
 export interface DealHighlight {

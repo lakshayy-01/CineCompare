@@ -146,7 +146,7 @@ export function HeroSection({ featuredMovies }: HeroSectionProps) {
                     {activeMovie.releaseDateLabel}
                   </span>
                   <span className="rounded-full border border-white/10 bg-white/[0.04] px-2.5 py-1 text-xs text-[#C6CDE0]">
-                    {activeMovie.certification}
+                    {activeMovie.certification ?? 'Unverified'}
                   </span>
                 </div>
 

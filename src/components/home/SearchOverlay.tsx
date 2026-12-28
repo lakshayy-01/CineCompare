@@ -7,7 +7,7 @@ import { useLocation } from '../../context/LocationContext';
 import { activeAdapter } from '../../services/adapterFactory';
 import { isAbortError } from '../../services/cinemaAdapter';
 import type { Cinema, Movie } from '../../types/cinecompare';
-import { formatInr } from '../../utils/format';
+import { formatDistanceKm, formatInr } from '../../utils/format';
 import { MoviePoster } from '../movie/MoviePoster';
 
 const QUICK_TAGS = ['IMAX', 'Hindi', 'Tamil', 'Sci-Fi', 'Dolby Atmos', 'Drama'];
@@ -284,10 +284,21 @@ export function SearchOverlay() {
                               )}
                             </span>
                             <span className="mt-0.5 text-xs text-[#8E98B2]">
-                              {cinema.area} · {cinema.distanceKm.toFixed(1)} km · Demo total from{' '}
-                              <span className="tabular-nums text-[#F0D59B]">
-                                {formatInr(cinema.startingTotalInr)}
-                              </span>
+                              {cinema.area}
+                              {formatDistanceKm(cinema.distanceKm)
+                                ? ` · ${formatDistanceKm(cinema.distanceKm)}`
+                                : ''}{' '}
+                              ·{' '}
+                              {cinema.startingTotalInr !== null ? (
+                                <>
+                                  Demo total from{' '}
+                                  <span className="tabular-nums text-[#F0D59B]">
+                                    {formatInr(cinema.startingTotalInr)}
+                                  </span>
+                                </>
+                              ) : (
+                                <span>Price unavailable</span>
+                              )}
                             </span>
                           </button>
                         ))}

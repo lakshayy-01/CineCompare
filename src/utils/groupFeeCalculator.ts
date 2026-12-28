@@ -51,7 +51,18 @@ export function computeGroupFeeComparison(params: {
   const options: GroupFeeOption[] = [];
   for (const entries of Object.values(showtimesByCinema)) {
     for (const entry of entries) {
-      if (entry.movie.id === movieId && entry.slot.period === period) {
+      const entryIsDemo = entry.sourceMeta?.isDemo ?? entry.cinema.isDemo;
+      if (
+        entryIsDemo &&
+        entry.movie.id === movieId &&
+        entry.slot.period === period &&
+        typeof entry.slot.basePriceInr === 'number' &&
+        Number.isFinite(entry.slot.basePriceInr) &&
+        typeof entry.slot.convenienceFeeInr === 'number' &&
+        Number.isFinite(entry.slot.convenienceFeeInr) &&
+        typeof entry.slot.finalPayableInr === 'number' &&
+        Number.isFinite(entry.slot.finalPayableInr)
+      ) {
         options.push({
           entry,
           pricing: calculateGroupDemoPricing(

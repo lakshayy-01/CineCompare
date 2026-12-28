@@ -1918,6 +1918,588 @@ async function main() {
       'Login/401/501/RBAC-403/logout/revoke/idle-expiry, email+password UI & zero storage/secrets'
     );
 
+    // --- PHASE 6E: Integration Readiness Fixes ---
+    const formatMod = await vite.ssrLoadModule('/src/utils/format.ts');
+    const pricingMod = await vite.ssrLoadModule('/src/utils/pricing.ts');
+    const movieDiscMod = await vite.ssrLoadModule('/src/utils/movieDiscovery.ts');
+
+    // 1. Nullable formatters (price, runtime, CBFC certification)
+    assert(
+      formatMod.formatInr(null) === 'Not provided' &&
+        formatMod.formatInr(undefined) === 'Not provided' &&
+        formatMod.formatInr(Number.NaN) === 'Not provided' &&
+        formatMod.formatInr(250) === '₹250',
+      'Phase 6E: formatInr must return "Not provided" for null/undefined/NaN',
+      errors
+    );
+    assert(
+      formatMod.formatRuntime(null) === 'Not provided' &&
+        formatMod.formatRuntime(0) === 'Not provided' &&
+        formatMod.formatRuntime(150) === '2h 30m',
+      'Phase 6E: formatRuntime must return "Not provided" for null/<=0',
+      errors
+    );
+    assert(
+      formatMod.formatCertification(null) === 'Unverified' &&
+        formatMod.formatCertification('U/A') === 'U/A' &&
+        formatMod.formatCertification('UA 13+') === 'UA 13+',
+      'Phase 6E: formatCertification must return "Unverified" for null and preserve exact CBFC labels',
+      errors
+    );
+    pass('Phase 6E Null Formatters', 'formatInr, formatRuntime, formatCertification handle null honestly');
+
+    // 2. resolveSlotPricing(): demo uses 18% GST, provider NEVER uses demo GST
+    const demoResolved = pricingMod.resolveSlotPricing(
+      { basePriceInr: 250, convenienceFeeInr: 30, taxesInr: 5, finalPayableInr: 285 },
+      3,
+      true
+    );
+    const demoExpected = pricingMod.calculateGroupDemoPricing(250, 30, 3);
+    assert(
+      demoResolved.isDemo === true &&
+        demoResolved.completeness === 'full' &&
+        demoResolved.perTicket.taxRatePercent === 18 &&
+        demoResolved.finalPayableTotalInr === demoExpected.finalPayableTotalInr,
+      'Phase 6E: demo resolveSlotPricing must match calculateGroupDemoPricing',
+      errors
+    );
+
+    // Provider full pricing with non-18% tax (e.g., 12% or flat ₹10) must be preserved verbatim
+    const provFull = pricingMod.resolveSlotPricing(
+      {
+        basePriceInr: 300,
+        convenienceFeeInr: 50,
+        taxesInr: 10,
+        finalPayableInr: 360,
+        pricingCompleteness: 'full',
+      },
+      2,
+      false
+    );
+    assert(
+      provFull.isDemo === false &&
+        provFull.completeness === 'full' &&
+        provFull.perTicket.taxRatePercent === null &&
+        provFull.perTicket.taxesInr === 10 &&
+        provFull.finalPayableTotalInr === 720,
+      `Phase 6E: provider full pricing modified by demo GST: ${JSON.stringify(provFull)}`,
+      errors
+    );
+
+    // Provider base_only & none pricing must keep missing fee/tax/final strictly null
+    const provBaseOnly = pricingMod.resolveSlotPricing(
+      {
+        basePriceInr: 280,
+        convenienceFeeInr: null,
+        taxesInr: null,
+        finalPayableInr: null,
+        pricingCompleteness: 'base_only',
+      },
+      4,
+      false
+    );
+    const provNone = pricingMod.resolveSlotPricing(
+      {
+        basePriceInr: null,
+        convenienceFeeInr: null,
+        taxesInr: null,
+        finalPayableInr: null,
+        pricingCompleteness: 'none',
+      },
+      2,
+      false
+    );
+    assert(
+      provBaseOnly.completeness === 'base_only' &&
+        provBaseOnly.baseTotalInr === 1120 &&
+        provBaseOnly.convenienceFeeTotalInr === null &&
+        provBaseOnly.taxesTotalInr === null &&
+        provBaseOnly.finalPayableTotalInr === null &&
+        provNone.completeness === 'none' &&
+        provNone.baseTotalInr === null &&
+        provNone.finalPayableTotalInr === null,
+      'Phase 6E: provider base_only/none pricing must never fabricate zero or demo GST',
+      errors
+    );
+    pass('Phase 6E Pricing Isolation', 'Demo 18% GST preserved; provider full/base_only/none untouched');
+
+    // 3. compareShare preserves provider 3D, sold_out, unknown, null prices & HTTPS-only bookingUrl
+    const provPersisted = share.sanitizePersistedCompareState({
+      ticketCount: 2,
+      items: [
+        {
+          key: 'prov-1:slot-3d',
+          movieId: 'm1',
+          movieTitle: 'Provider 3D Film',
+          moviePosterUrl: null,
+          movieSlug: 'provider-3d-film',
+          language: 'Hindi',
+          cinemaId: 'pc1',
+          cinemaName: 'Partner Cinema',
+          cinemaArea: 'Bandra',
+          cityId: 'mumbai',
+          distanceKm: 2.5,
+          dateKey: todayKey,
+          isDemo: false,
+          sourceMeta: {
+            isDemo: false,
+            providerName: 'partner-x',
+            fetchedAt: '2026-12-28T10:00:00.000Z',
+            isStale: true,
+            attributionText: 'Data by Partner X',
+            attributionUrl: 'https://partner-x.example/',
+          },
+          slot: {
+            id: 'slot-3d',
+            time: '07:00 PM',
+            period: 'Evening',
+            format: '3D',
+            seatTier: 'Prime',
+            basePriceInr: 320,
+            convenienceFeeInr: null,
+            taxesInr: null,
+            finalPayableInr: null,
+            pricingCompleteness: 'base_only',
+            availability: 'sold_out',
+            seatsNote: '',
+            bookingUrl: 'javascript:alert(1)',
+          },
+        },
+        {
+          key: 'prov-2:slot-none',
+          movieId: 'm1',
+          movieTitle: 'Provider Unknown Film',
+          moviePosterUrl: null,
+          movieSlug: 'provider-unknown-film',
+          language: 'Hindi',
+          cinemaId: 'pc2',
+          cinemaName: 'Partner Cinema 2',
+          cinemaArea: 'Andheri',
+          cityId: 'mumbai',
+          distanceKm: 4.1,
+          dateKey: todayKey,
+          isDemo: false,
+          slot: {
+            id: 'slot-none',
+            time: '09:00 PM',
+            period: 'Night',
+            format: '3D IMAX',
+            seatTier: 'Executive',
+            basePriceInr: null,
+            convenienceFeeInr: null,
+            taxesInr: null,
+            finalPayableInr: null,
+            pricingCompleteness: 'none',
+            availability: 'unknown',
+            seatsNote: '',
+            bookingUrl: 'https://partner-x.example/book/123',
+          },
+        },
+      ],
+    });
+    assert(
+      provPersisted.droppedCount === 0 &&
+        provPersisted.state.items.length === 2 &&
+        provPersisted.state.items[0].isDemo === false &&
+        provPersisted.state.items[0].slot.format === '3D' &&
+        provPersisted.state.items[0].slot.availability === 'sold_out' &&
+        provPersisted.state.items[0].slot.taxesInr === null &&
+        provPersisted.state.items[0].slot.bookingUrl === null &&
+        provPersisted.state.items[0].sourceMeta?.isStale === true &&
+        provPersisted.state.items[1].slot.format === '3D IMAX' &&
+        provPersisted.state.items[1].slot.availability === 'unknown' &&
+        provPersisted.state.items[1].slot.basePriceInr === null &&
+        provPersisted.state.items[1].slot.bookingUrl === 'https://partner-x.example/book/123',
+      `Phase 6E: compareShare failed to preserve provider fields safely: ${JSON.stringify(provPersisted)}`,
+      errors
+    );
+    pass('Phase 6E CompareShare Provider Safety', '3D/3D IMAX, sold_out/unknown, nullable prices, stale meta & HTTPS-only bookingUrl preserved');
+
+    // 4. Discovery, GroupFeeCalculator & MovieSort handle null prices / non-demo / null runtime safely
+    const mockProvMovie = {
+      ...DEMO_MOVIES[0],
+      id: 'prov-m1',
+      slug: 'prov-m1',
+      durationMinutes: null,
+      certification: null,
+      isDemo: false,
+      availableCityIds: ['mumbai'],
+    };
+    const mockProvCinema = {
+      ...DEMO_CINEMAS[0],
+      id: 'prov-c1',
+      cityId: 'mumbai',
+      rating: null,
+      startingTotalInr: null,
+      avgConvenienceFeeInr: null,
+      screenCount: null,
+      isDemo: false,
+    };
+    const mockProvEntry = {
+      key: 'prov-offer:slot-1',
+      movie: mockProvMovie,
+      cinema: mockProvCinema,
+      cityId: 'mumbai',
+      cityName: 'Mumbai',
+      dateKey: todayKey,
+      dateLabel: 'Today',
+      language: mockProvMovie.primaryLanguage,
+      slot: {
+        id: 'slot-1',
+        time: '07:00 PM',
+        period: 'Evening',
+        format: '3D',
+        seatTier: 'Classic',
+        basePriceInr: 300,
+        convenienceFeeInr: null,
+        taxesInr: null,
+        finalPayableInr: null,
+        pricingCompleteness: 'base_only',
+        availability: 'unknown',
+        seatsNote: '',
+      },
+      sourceMeta: {
+        isDemo: false,
+        providerName: 'partner-x',
+        fetchedAt: '2026-12-28T10:00:00.000Z',
+        isStale: false,
+      },
+    };
+    const discItems = cd.buildCinemaDiscoveryItems({
+      cinemas: [mockProvCinema],
+      cityName: 'Mumbai',
+      cityId: 'mumbai',
+      movies: [mockProvMovie],
+      showtimesByCinema: { 'prov-c1': [mockProvEntry] },
+      filters: cd.createDefaultCinemaFilters(todayKey),
+    });
+    assert(
+      discItems.length === 1 && discItems[0].lowestFinalPriceInr === null,
+      `Phase 6E: buildCinemaDiscoveryItems must return null when all prices are null, got ${discItems[0]?.lowestFinalPriceInr}`,
+      errors
+    );
+    const calcSkip = calc.computeGroupFeeComparison({
+      showtimesByCinema: { 'prov-c1': [mockProvEntry] },
+      movieId: 'prov-m1',
+      period: 'Evening',
+      quantity: 3,
+    });
+    assert(
+      calcSkip.status === 'empty' && calcSkip.optionCount === 0,
+      'Phase 6E: groupFeeCalculator must exclude non-demo/null-price provider slots',
+      errors
+    );
+    const runtimeSorted = movieDiscMod.filterAndSortMovies(
+      [mockProvMovie, { ...DEMO_MOVIES[1], durationMinutes: 120 }],
+      { ...movieDiscMod.DEFAULT_MOVIE_FILTERS, sortBy: 'runtime_asc' }
+    );
+    assert(
+      runtimeSorted[0].durationMinutes === 120 && runtimeSorted[1].durationMinutes === null,
+      'Phase 6E: runtime_asc sort must place null durationMinutes after known runtimes',
+      errors
+    );
+    pass('Phase 6E Null-Safe Discovery & Sort', 'Cinema discovery, GroupFeeCalculator & runtime_asc handle null/provider rows cleanly');
+
+    // 5. Static UI attribution, freshness, pricing & safe-link checks
+    const p6eShowtimeCardSrc = fs.readFileSync(
+      path.join(projectRoot, 'src/components/cinema/ShowtimeCard.tsx'),
+      'utf8'
+    );
+    const p6eDrawerSrc = fs.readFileSync(
+      path.join(projectRoot, 'src/components/compare/DemoSummaryDrawer.tsx'),
+      'utf8'
+    );
+    const p6eComparePageSrc = fs.readFileSync(
+      path.join(projectRoot, 'src/pages/ComparePage.tsx'),
+      'utf8'
+    );
+    const p6eAvailBadgeSrc = fs.readFileSync(
+      path.join(projectRoot, 'src/components/compare/AvailabilityBadge.tsx'),
+      'utf8'
+    );
+    const p6eMovieDetailSrc = fs.readFileSync(
+      path.join(projectRoot, 'src/pages/MovieDetailPage.tsx'),
+      'utf8'
+    );
+    const p6eCinemaDetailSrc = fs.readFileSync(
+      path.join(projectRoot, 'src/pages/CinemaDetailPage.tsx'),
+      'utf8'
+    );
+    const p6eCinemaCardSrc = fs.readFileSync(
+      path.join(projectRoot, 'src/components/cinema/CinemaCard.tsx'),
+      'utf8'
+    );
+    assert(
+      p6eAvailBadgeSrc.includes('sold_out') &&
+        p6eAvailBadgeSrc.includes('unknown') &&
+        p6eShowtimeCardSrc.includes('SourceAttribution') &&
+        p6eShowtimeCardSrc.includes('Stale data') &&
+        p6eShowtimeCardSrc.includes('rel="noopener noreferrer"') &&
+        p6eDrawerSrc.includes('resolveSlotPricing') &&
+        p6eDrawerSrc.includes('SourceAttribution') &&
+        p6eDrawerSrc.includes('rel="noopener noreferrer"') &&
+        p6eComparePageSrc.includes('resolveSlotPricing') &&
+        p6eComparePageSrc.includes('SourceAttribution') &&
+        p6eMovieDetailSrc.includes('SourceAttribution') &&
+        p6eCinemaDetailSrc.includes('SourceAttribution') &&
+        p6eCinemaCardSrc.includes('SourceAttribution') &&
+        !p6eDrawerSrc.includes('calculateGroupDemoPricing') &&
+        !p6eComparePageSrc.includes('calculateGroupDemoPricing'),
+      'Phase 6E: UI components missing SourceAttribution, stale badge, sold_out/unknown, resolveSlotPricing, or safe rel link',
+      errors
+    );
+    pass('Phase 6E UI Attribution & Honesty', 'SourceAttribution, freshness, resolveSlotPricing, sold_out/unknown & HTTPS rel guards verified');
+
+    // 6. Review-correction checks: authoritative pricingDetails, fail-safe isDemo,
+    // sanitizeHttpsUrl, formatDistanceKm, formatFetchedAt & provider share hydration
+    const sourceMod = await vite.ssrLoadModule('/src/utils/source.ts');
+    assert(
+      sourceMod.sanitizeHttpsUrl('https://partner.example/book?id=1') ===
+        'https://partner.example/book?id=1' &&
+        sourceMod.sanitizeHttpsUrl('https://') === null &&
+        sourceMod.sanitizeHttpsUrl('https:// bad url') === null &&
+        sourceMod.sanitizeHttpsUrl('http://partner.example/') === null &&
+        sourceMod.sanitizeHttpsUrl('javascript:alert(1)') === null,
+      'Phase 6E: sanitizeHttpsUrl must strictly validate HTTPS URLs with hostname',
+      errors
+    );
+    assert(
+      formatMod.formatDistanceKm(Number.NaN) === null &&
+        formatMod.formatDistanceKm(-1) === null &&
+        formatMod.formatDistanceKm(null) === null &&
+        formatMod.formatDistanceKm(2.54) === '2.5 km',
+      'Phase 6E: formatDistanceKm must guard NaN/negative/null',
+      errors
+    );
+    const fetchedLabel = sourceMod.formatFetchedAt('2026-12-28T10:00:00.000Z');
+    assert(
+      typeof fetchedLabel === 'string' &&
+        fetchedLabel.includes('IST') &&
+        sourceMod.formatFetchedAt('not-a-date') === null &&
+        sourceMod.formatFetchedAt(null) === null,
+      'Phase 6E: formatFetchedAt must format valid ISO in IST and reject invalid inputs',
+      errors
+    );
+
+    // Authoritative pricingDetails: explicit nulls override stale top-level numbers
+    const authPricing = pricingMod.resolveSlotPricing(
+      {
+        basePriceInr: 300,
+        convenienceFeeInr: 40,
+        taxesInr: 7,
+        finalPayableInr: 347,
+        pricingCompleteness: 'base_only',
+        pricingDetails: {
+          completeness: 'base_only',
+          currency: 'INR',
+          basePriceInr: 300,
+          convenienceFeeInr: null,
+          taxesInr: null,
+          finalPayableInr: null,
+          feeSourceNote: 'Verified at partner',
+        },
+      },
+      2,
+      false
+    );
+    assert(
+      authPricing.completeness === 'base_only' &&
+        authPricing.baseTotalInr === 600 &&
+        authPricing.convenienceFeeTotalInr === null &&
+        authPricing.taxesTotalInr === null &&
+        authPricing.finalPayableTotalInr === null,
+      'Phase 6E: pricingDetails explicit nulls must override stale top-level slot fields',
+      errors
+    );
+
+    // Fail-safe isDemo: untagged records default to false (never apply demo GST)
+    assert(
+      sourceMod.resolveIsDemo({}) === false &&
+        sourceMod.resolveIsDemo({ slot: { providerName: 'partner-x' } }) === false &&
+        sourceMod.resolveIsDemo({ isDemo: true }) === true &&
+        sourceMod.resolveIsDemo({ isDemo: true, sourceMeta: { isDemo: false } }) === false,
+      'Phase 6E: resolveIsDemo must fail safe to false when metadata is missing/ambiguous',
+      errors
+    );
+    const untaggedProvPersisted = share.sanitizeComparisonItem({
+      key: 'untagged-prov:slot-1',
+      movieId: 'm1',
+      movieTitle: 'Untagged Provider Film',
+      moviePosterUrl: null,
+      movieSlug: 'untagged-provider-film',
+      language: 'Hindi',
+      cinemaId: 'c1',
+      cinemaName: 'Partner Cinema',
+      cinemaArea: 'Saket',
+      cityId: 'delhi',
+      distanceKm: 3.0,
+      dateKey: todayKey,
+      slot: {
+        id: 'slot-1',
+        time: '06:00 PM',
+        period: 'Evening',
+        format: '3D',
+        seatTier: 'Classic',
+        providerName: 'partner-x',
+        basePriceInr: 250,
+        convenienceFeeInr: 30,
+        taxesInr: 2,
+        finalPayableInr: 282,
+        pricingCompleteness: 'full',
+        availability: 'available',
+        seatsNote: '',
+      },
+    });
+    assert(
+      untaggedProvPersisted !== null &&
+        untaggedProvPersisted.isDemo === false &&
+        untaggedProvPersisted.slot.taxesInr === 2 &&
+        untaggedProvPersisted.slot.finalPayableInr === 282,
+      'Phase 6E: untagged record with providerName must NOT be coerced to demo GST',
+      errors
+    );
+
+    // Provider hydration test: 3D, sold_out, base_only, HTTPS & unsafe bookingUrl
+    const mockProviderAdapter = {
+      getMovies: async () => [
+        {
+          ...DEMO_MOVIES[0],
+          id: 'prov-hyd-m1',
+          slug: 'prov-hyd-m1',
+          languages: ['Hindi'],
+          primaryLanguage: 'Hindi',
+          releaseStatus: 'now_showing',
+          isDemo: false,
+          durationMinutes: null,
+          certification: null,
+        },
+      ],
+      getShowtimeOffers: async () => [
+        {
+          id: 'partner-x-offer-1',
+          movieId: 'prov-hyd-m1',
+          cinemaId: 'prov-hyd-c1',
+          cityId: 'mumbai',
+          dateKey: todayKey,
+          language: 'Hindi',
+          cinemaName: 'Partner Multiplex',
+          cinemaArea: 'Andheri',
+          distanceKm: 4.2,
+          isDemo: false,
+          lowestFinalInr: null,
+          providerName: 'partner-x',
+          pricingCompleteness: 'base_only',
+          sourceMeta: {
+            isDemo: false,
+            providerName: 'partner-x',
+            fetchedAt: '2026-12-28T10:00:00.000Z',
+            isStale: false,
+            attributionText: 'Data by Partner X',
+            attributionUrl: 'https://partner-x.example/',
+          },
+          showtimes: [
+            {
+              id: 'slot-3d-soldout',
+              time: '08:00 PM',
+              period: 'Evening',
+              format: '3D',
+              rawFormat: 'Dolby Atmos 3D',
+              seatTier: 'Prime',
+              basePriceInr: 310,
+              convenienceFeeInr: null,
+              taxesInr: null,
+              finalPayableInr: null,
+              pricingCompleteness: 'base_only',
+              pricingDetails: {
+                completeness: 'base_only',
+                currency: 'INR',
+                basePriceInr: 310,
+                convenienceFeeInr: null,
+                taxesInr: null,
+                finalPayableInr: null,
+                feeSourceNote: 'Fees verified at booking partner',
+              },
+              availability: 'sold_out',
+              seatsNote: '',
+              bookingUrl: 'https://partner-x.example/book/3d',
+            },
+            {
+              id: 'slot-bad-url',
+              time: '10:30 PM',
+              period: 'Night',
+              format: '3D',
+              seatTier: 'Classic',
+              basePriceInr: 250,
+              convenienceFeeInr: null,
+              taxesInr: null,
+              finalPayableInr: null,
+              pricingCompleteness: 'base_only',
+              availability: 'unknown',
+              seatsNote: '',
+              bookingUrl: 'javascript:alert(1)',
+            },
+          ],
+        },
+      ],
+    };
+    const provHydration = await share.hydrateSharedComparisonItems(
+      [
+        {
+          cityId: 'mumbai',
+          movieId: 'prov-hyd-m1',
+          cinemaId: 'prov-hyd-c1',
+          dateKey: todayKey,
+          language: 'Hindi',
+          slotId: 'slot-3d-soldout',
+        },
+        {
+          cityId: 'mumbai',
+          movieId: 'prov-hyd-m1',
+          cinemaId: 'prov-hyd-c1',
+          dateKey: todayKey,
+          language: 'Hindi',
+          slotId: 'slot-bad-url',
+        },
+      ],
+      mockProviderAdapter
+    );
+    assert(
+      provHydration.items.length === 2 &&
+        provHydration.skippedCount === 0 &&
+        provHydration.items[0].isDemo === false &&
+        provHydration.items[0].slot.format === '3D' &&
+        provHydration.items[0].slot.availability === 'sold_out' &&
+        provHydration.items[0].slot.basePriceInr === 310 &&
+        provHydration.items[0].slot.convenienceFeeInr === null &&
+        provHydration.items[0].slot.taxesInr === null &&
+        provHydration.items[0].slot.finalPayableInr === null &&
+        provHydration.items[0].slot.pricingCompleteness === 'base_only' &&
+        provHydration.items[0].slot.bookingUrl === 'https://partner-x.example/book/3d' &&
+        provHydration.items[1].slot.availability === 'unknown' &&
+        provHydration.items[1].slot.bookingUrl === null,
+      `Phase 6E: provider share hydration failed: ${JSON.stringify(provHydration)}`,
+      errors
+    );
+
+    const p6eSourceAttrSrc = fs.readFileSync(
+      path.join(projectRoot, 'src/components/ui/SourceAttribution.tsx'),
+      'utf8'
+    );
+    assert(
+      p6eComparePageSrc.includes('MIXED SOURCES') &&
+        p6eComparePageSrc.includes('PROVIDER DATA') &&
+        p6eDrawerSrc.includes('Read-only provider price inspection') &&
+        p6eMovieDetailSrc.includes('if (!activeSlot) return null') &&
+        p6eSourceAttrSrc.includes('formatFetchedAt') &&
+        p6eSourceAttrSrc.includes('sanitizeHttpsUrl'),
+      'Phase 6E: review corrections missing mixed/provider banners, empty-slot guard, or freshness/URL helper',
+      errors
+    );
+    pass(
+      'Phase 6E Review Corrections',
+      'Authoritative pricingDetails, fail-safe isDemo, strict HTTPS URL, IST freshness, empty-slot guard & provider hydration (3D/sold_out/base_only)'
+    );
+
     console.log('--- CINECOMPARE AUTOMATED TEST REPORT ---');
     for (const r of results) {
       console.log(`PASS  ${r.label}${r.detail ? ` — ${r.detail}` : ''}`);

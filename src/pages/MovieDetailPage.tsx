@@ -20,6 +20,7 @@ import { AvailabilityBadge } from '../components/compare/AvailabilityBadge';
 import { SkeletonComparisonRow } from '../components/ui/SkeletonCard';
 import { DetectedLocationBanner } from '../components/ui/DetectedLocationBanner';
 import { DataErrorState } from '../components/ui/DataErrorState';
+import { SourceAttribution } from '../components/ui/SourceAttribution';
 import { useLocation } from '../context/LocationContext';
 import { useCompare } from '../context/CompareContext';
 import { useWatchlist } from '../context/WatchlistContext';
@@ -34,7 +35,8 @@ import type {
   ShowtimeOffer,
   ShowtimeSlot,
 } from '../types/cinecompare';
-import { formatInr, formatRuntime } from '../utils/format';
+import { formatDistanceKm, formatInr, formatRuntime } from '../utils/format';
+import { sanitizeHttpsUrl } from '../utils/source';
 
 type SortOption = 'lowest_total' | 'nearest' | 'lowest_fee';
 type ViewMode = 'cards' | 'table';
@@ -119,7 +121,9 @@ export function MovieDetailPage() {
         const map: Record<string, string> = {};
         next.forEach((offer) => {
           const cheapest = [...offer.showtimes].sort(
-            (a, b) => a.finalPayableInr - b.finalPayableInr
+            (a, b) =>
+              (a.finalPayableInr ?? Number.MAX_SAFE_INTEGER) -
+              (b.finalPayableInr ?? Number.MAX_SAFE_INTEGER)
           )[0];
           if (cheapest) map[offer.id] = cheapest.id;
         });
@@ -150,20 +154,33 @@ export function MovieDetailPage() {
     return [...offers].sort((a, b) => {
       const slotA = a.showtimes.find((s) => s.id === activeSlotMap[a.id]) ?? a.showtimes[0];
       const slotB = b.showtimes.find((s) => s.id === activeSlotMap[b.id]) ?? b.showtimes[0];
-      if (sortBy === 'nearest') return a.distanceKm - b.distanceKm;
-      if (sortBy === 'lowest_fee') return slotA.convenienceFeeInr - slotB.convenienceFeeInr;
-      return slotA.finalPayableInr - slotB.finalPayableInr;
+      if (sortBy === 'nearest') {
+        const distA = Number.isFinite(a.distanceKm) ? a.distanceKm : Number.MAX_SAFE_INTEGER;
+        const distB = Number.isFinite(b.distanceKm) ? b.distanceKm : Number.MAX_SAFE_INTEGER;
+        return distA - distB;
+      }
+      if (sortBy === 'lowest_fee') {
+        return (
+          (slotA?.convenienceFeeInr ?? Number.MAX_SAFE_INTEGER) -
+          (slotB?.convenienceFeeInr ?? Number.MAX_SAFE_INTEGER)
+        );
+      }
+      return (
+        (slotA?.finalPayableInr ?? Number.MAX_SAFE_INTEGER) -
+        (slotB?.finalPayableInr ?? Number.MAX_SAFE_INTEGER)
+      );
     });
   }, [offers, activeSlotMap, sortBy]);
 
   const globalLowestTotal = useMemo(() => {
-    if (sortedOffers.length === 0) return Infinity;
-    return Math.min(
-      ...sortedOffers.map((o) => {
+    const totals = sortedOffers
+      .map((o) => {
         const s = o.showtimes.find((x) => x.id === activeSlotMap[o.id]) ?? o.showtimes[0];
-        return s.finalPayableInr;
+        return s?.finalPayableInr ?? null;
       })
-    );
+      .filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+    if (totals.length === 0) return null;
+    return Math.min(...totals);
   }, [sortedOffers, activeSlotMap]);
 
   const buildSelectedItem = (offer: ShowtimeOffer, slot: ShowtimeSlot): SelectedComparisonItem => ({
@@ -180,6 +197,8 @@ export function MovieDetailPage() {
     distanceKm: offer.distanceKm,
     dateKey: offer.dateKey,
     slot,
+    isDemo: offer.sourceMeta?.isDemo ?? offer.isDemo,
+    sourceMeta: offer.sourceMeta,
   });
 
   if (!movie && !loading) {
@@ -270,7 +289,7 @@ export function MovieDetailPage() {
                       </span>
                     )}
                     <span className="rounded-full border border-white/12 bg-white/[0.05] px-2.5 py-1 text-xs text-[#D2D8E6]">
-                      {movie.certification}
+                      {movie.certification ?? 'Unverified'}
                     </span>
                     <span className="inline-flex items-center gap-1 rounded-full border border-white/12 bg-white/[0.05] px-2.5 py-1 text-xs text-[#D2D8E6]">
                       <Calendar className="h-3 w-3 text-[#D4AF5F]" />
@@ -280,8 +299,15 @@ export function MovieDetailPage() {
                       {formatRuntime(movie.durationMinutes)}
                     </span>
                     <span className="rounded-full border border-[#D4AF5F]/25 bg-[#D4AF5F]/[0.07] px-2.5 py-1 text-[11px] font-medium text-[#D8CFAF]">
-                      DEMO DATA
+                      {(movie.sourceMeta?.isDemo ?? movie.isDemo)
+                        ? 'DEMO DATA'
+                        : movie.sourceMeta?.providerName ?? 'PROVIDER DATA'}
                     </span>
+                    {!(movie.sourceMeta?.isDemo ?? movie.isDemo) && movie.sourceMeta?.isStale && (
+                      <span className="rounded-full border border-amber-400/35 bg-amber-400/12 px-2.5 py-1 text-[11px] font-medium text-[#FDE68A]">
+                        Stale data
+                      </span>
+                    )}
                   </div>
 
                   <h1 className="mt-4 font-display text-4xl font-semibold tracking-tight text-[#F5F6FA] sm:text-5xl lg:text-6xl">
@@ -552,9 +578,18 @@ export function MovieDetailPage() {
                       const activeSlot =
                         offer.showtimes.find((s) => s.id === activeSlotMap[offer.id]) ??
                         offer.showtimes[0];
+                      if (!activeSlot) return null;
                       const compareItem = buildSelectedItem(offer, activeSlot);
                       const pinned = isSelected(compareItem.key);
-                      const isLowest = activeSlot.finalPayableInr === globalLowestTotal;
+                      const offerIsDemo = offer.sourceMeta?.isDemo ?? offer.isDemo;
+                      const isLowest =
+                        globalLowestTotal !== null &&
+                        activeSlot.finalPayableInr !== null &&
+                        activeSlot.finalPayableInr === globalLowestTotal;
+                      const safeBookingUrl = !offerIsDemo
+                        ? sanitizeHttpsUrl(activeSlot.bookingUrl)
+                        : null;
+                      const distanceLabel = formatDistanceKm(offer.distanceKm);
 
                       return (
                         <motion.article
@@ -576,7 +611,7 @@ export function MovieDetailPage() {
                               <div className="flex flex-wrap items-center gap-2">
                                 {isLowest && (
                                   <span className="rounded-full bg-gold-gradient px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-[#080A12]">
-                                    Lowest Demo Total
+                                    {offerIsDemo ? 'Lowest Demo Total' : 'Lowest Total'}
                                   </span>
                                 )}
                                 {offer.isInSelectedLocality && (
@@ -584,7 +619,16 @@ export function MovieDetailPage() {
                                     In {offer.cinemaArea}
                                   </span>
                                 )}
-                                <AvailabilityBadge status={activeSlot.availability} compact />
+                                {!offerIsDemo && offer.sourceMeta?.isStale && (
+                                  <span className="rounded-full border border-amber-400/35 bg-amber-400/12 px-2 py-0.5 text-[10px] font-semibold text-[#FDE68A]">
+                                    Stale data
+                                  </span>
+                                )}
+                                <AvailabilityBadge
+                                  status={activeSlot.availability}
+                                  compact
+                                  isDemo={offerIsDemo}
+                                />
                               </div>
                               <Link
                                 to={`/cinemas/${offer.cinemaId}`}
@@ -594,17 +638,29 @@ export function MovieDetailPage() {
                               </Link>
                               <p className="mt-1 inline-flex items-center gap-1.5 text-xs text-[#9AA4BC]">
                                 <MapPin className="h-3.5 w-3.5 shrink-0 text-[#D4AF5F]" />
-                                {offer.cinemaArea} ·{' '}
-                                <span className="tabular-nums font-medium text-[#D2D8E6]">
-                                  {offer.distanceKm.toFixed(1)} km
-                                </span>
+                                {offer.cinemaArea}
+                                {distanceLabel ? (
+                                  <>
+                                    {' '}·{' '}
+                                    <span className="tabular-nums font-medium text-[#D2D8E6]">
+                                      {distanceLabel}
+                                    </span>
+                                  </>
+                                ) : null}
                                 <span aria-hidden="true">•</span>
-                                <span>Demo Venue</span>
+                                <span>
+                                  {offerIsDemo
+                                    ? 'Demo Venue'
+                                    : offer.sourceMeta?.providerName ?? offer.providerName ?? 'Provider Venue'}
+                                </span>
                               </p>
                               {offer.distanceOriginLabel && (
                                 <p className="mt-0.5 text-[10.5px] text-[#7D87A0]">
                                   Distance from {offer.distanceOriginLabel}
                                 </p>
+                              )}
+                              {!offerIsDemo && (
+                                <SourceAttribution sourceMeta={offer.sourceMeta} className="mt-1.5" />
                               )}
                             </div>
 
@@ -655,10 +711,16 @@ export function MovieDetailPage() {
                                     Base {formatInr(activeSlot.basePriceInr)}
                                   </p>
                                   <p className="tabular-nums text-[#B4BED4]">
-                                    Fee +{formatInr(activeSlot.convenienceFeeInr)}
+                                    Fee{' '}
+                                    {activeSlot.convenienceFeeInr !== null
+                                      ? `+${formatInr(activeSlot.convenienceFeeInr)}`
+                                      : 'Not provided'}
                                   </p>
                                   <p className="tabular-nums text-[#9AA4BC]">
-                                    Tax +{formatInr(activeSlot.taxesInr)} (demo)
+                                    Tax{' '}
+                                    {activeSlot.taxesInr !== null
+                                      ? `+${formatInr(activeSlot.taxesInr)}${offerIsDemo ? ' (demo)' : ''}`
+                                      : 'Not provided'}
                                   </p>
                                 </div>
                                 <div className="text-right">
@@ -668,10 +730,30 @@ export function MovieDetailPage() {
                                   <p className="tabular-nums font-display text-3xl font-semibold leading-none text-gold-gradient">
                                     {formatInr(activeSlot.finalPayableInr)}
                                   </p>
+                                  {!offerIsDemo &&
+                                    activeSlot.pricingCompleteness &&
+                                    activeSlot.pricingCompleteness !== 'full' && (
+                                      <p className="mt-1 text-[10.5px] text-[#9AA4BC]">
+                                        {activeSlot.pricingDetails?.feeSourceNote ??
+                                          (activeSlot.pricingCompleteness === 'base_only'
+                                            ? 'Base price only'
+                                            : 'Pricing unavailable')}
+                                      </p>
+                                    )}
                                 </div>
                               </div>
 
-                              <div className="flex w-full gap-2.5 lg:justify-end">
+                              <div className="flex w-full flex-wrap gap-2.5 lg:justify-end">
+                                {safeBookingUrl && (
+                                  <a
+                                    href={safeBookingUrl}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="inline-flex flex-1 items-center justify-center rounded-full border border-white/12 bg-white/[0.04] px-4 py-2.5 text-xs font-semibold text-[#D2D8E6] transition hover:border-[#D4AF5F]/45 hover:text-[#F0D59B] lg:flex-none"
+                                  >
+                                    Partner
+                                  </a>
+                                )}
                                 <button
                                   type="button"
                                   onClick={() => toggleItem(compareItem)}
@@ -689,7 +771,7 @@ export function MovieDetailPage() {
                                   onClick={() => openSummaryDrawer(compareItem)}
                                   className="bg-gold-gradient inline-flex flex-1 items-center justify-center rounded-full px-5 py-2.5 text-xs font-semibold text-[#080A12] shadow-[0_8px_22px_-8px_rgba(212,175,95,0.6)] transition lg:flex-none"
                                 >
-                                  Select (Demo)
+                                  {offerIsDemo ? 'Select (Demo)' : 'Inspect'}
                                 </button>
                               </div>
                             </div>
@@ -721,9 +803,15 @@ export function MovieDetailPage() {
                         const activeSlot =
                           offer.showtimes.find((s) => s.id === activeSlotMap[offer.id]) ??
                           offer.showtimes[0];
+                        if (!activeSlot) return null;
                         const compareItem = buildSelectedItem(offer, activeSlot);
                         const pinned = isSelected(compareItem.key);
-                        const isLowest = activeSlot.finalPayableInr === globalLowestTotal;
+                        const offerIsDemo = offer.sourceMeta?.isDemo ?? offer.isDemo;
+                        const distanceLabel = formatDistanceKm(offer.distanceKm);
+                        const isLowest =
+                          globalLowestTotal !== null &&
+                          activeSlot.finalPayableInr !== null &&
+                          activeSlot.finalPayableInr === globalLowestTotal;
                         return (
                           <tr
                             key={offer.id}
@@ -742,13 +830,13 @@ export function MovieDetailPage() {
                                 {offer.cinemaArea}
                                 {isLowest && (
                                   <span className="ml-2 rounded-full bg-gold-gradient px-1.5 py-0.5 text-[9px] font-bold uppercase text-[#080A12]">
-                                    Lowest Demo
+                                    {offerIsDemo ? 'Lowest Demo' : 'Lowest'}
                                   </span>
                                 )}
                               </p>
                             </td>
                             <td className="tabular-nums px-4 py-4 text-xs text-[#A4ADC2]">
-                              {offer.distanceKm.toFixed(1)} km
+                              {distanceLabel ?? '—'}
                             </td>
                             <td className="px-4 py-4">
                               <select
@@ -773,16 +861,24 @@ export function MovieDetailPage() {
                               {formatInr(activeSlot.basePriceInr)}
                             </td>
                             <td className="tabular-nums px-4 py-4 text-right text-xs text-[#A4ADC2]">
-                              +{formatInr(activeSlot.convenienceFeeInr)}
+                              {activeSlot.convenienceFeeInr !== null
+                                ? `+${formatInr(activeSlot.convenienceFeeInr)}`
+                                : 'Not provided'}
                             </td>
                             <td className="tabular-nums px-4 py-4 text-right text-xs text-[#9AA4BC]">
-                              +{formatInr(activeSlot.taxesInr)}
+                              {activeSlot.taxesInr !== null
+                                ? `+${formatInr(activeSlot.taxesInr)}`
+                                : 'Not provided'}
                             </td>
                             <td className="tabular-nums px-4 py-4 text-right font-display text-xl font-semibold text-gold-gradient">
                               {formatInr(activeSlot.finalPayableInr)}
                             </td>
                             <td className="px-4 py-4">
-                              <AvailabilityBadge status={activeSlot.availability} compact />
+                              <AvailabilityBadge
+                                status={activeSlot.availability}
+                                compact
+                                isDemo={offerIsDemo}
+                              />
                             </td>
                             <td className="px-5 py-4 text-right">
                               <div className="inline-flex gap-2">

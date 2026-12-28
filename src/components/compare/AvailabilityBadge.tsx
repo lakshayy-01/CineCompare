@@ -25,19 +25,39 @@ const STATUS_STYLES: Record<
     text: 'text-[#FCA5A5]',
     border: 'border-[#F87171]/25',
   },
+  sold_out: {
+    label: 'Sold Out',
+    dot: 'bg-[#94A3B8]',
+    bg: 'bg-slate-500/15',
+    text: 'text-slate-300',
+    border: 'border-slate-400/25',
+  },
+  unknown: {
+    label: 'Status Unavailable',
+    dot: 'bg-[#64748B]',
+    bg: 'bg-slate-500/10',
+    text: 'text-[#9AA4BC]',
+    border: 'border-white/15',
+  },
 };
 
 export function AvailabilityBadge({
   status,
   compact = false,
+  isDemo = true,
 }: {
   status: AvailabilityStatus;
   compact?: boolean;
+  isDemo?: boolean;
 }) {
-  const s = STATUS_STYLES[status];
+  const s = STATUS_STYLES[status] ?? STATUS_STYLES.unknown;
   return (
     <span
-      title="Demo Schedule Label (illustrative sample only — not live seat availability)"
+      title={
+        isDemo
+          ? 'Demo Schedule Label (illustrative sample only — not live seat availability)'
+          : 'Provider schedule status (no live seat count is fabricated; verify on partner)'
+      }
       className={`inline-flex items-center gap-1.5 rounded-full border ${s.border} ${s.bg} ${s.text} ${
         compact ? 'px-2 py-0.5 text-[10px]' : 'px-2.5 py-1 text-[11px]'
       } font-medium whitespace-nowrap`}

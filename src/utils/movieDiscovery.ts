@@ -122,8 +122,14 @@ export function filterAndSortMovies(
         const pB = b.startingPriceInr ?? Number.MAX_SAFE_INTEGER;
         return pA - pB;
       }
-      case 'runtime_asc':
+      case 'runtime_asc': {
+        if (a.durationMinutes === null && b.durationMinutes === null) {
+          return a.releaseDate.localeCompare(b.releaseDate);
+        }
+        if (a.durationMinutes === null) return 1;
+        if (b.durationMinutes === null) return -1;
         return a.durationMinutes - b.durationMinutes;
+      }
       case 'featured':
       default: {
         const score = (m: Movie) =>

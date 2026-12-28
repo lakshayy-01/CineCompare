@@ -96,7 +96,7 @@ function mapMovieRow(row, availableCityKeys, lowestPriceInfo, staleAfterMinutes)
     genres: row.genres ?? [],
     languages: row.languages ?? [],
     primaryLanguage: row.primary_language,
-    rating: row.rating !== null ? Number(row.rating) : null,
+    rating: row.rating !== null && row.rating !== undefined ? Number(row.rating) : null,
     certification: row.certification ?? null,
     durationMinutes:
       row.duration_minutes !== null && row.duration_minutes !== undefined
@@ -157,11 +157,14 @@ function mapCinemaRow(row, originCoords, originLabel, localityFilter, startingTo
     isInSelectedLocality,
     formats: row.formats ?? [],
     amenities: row.amenities ?? [],
-    rating: row.rating !== null ? Number(row.rating) : 0,
+    rating: row.rating !== null && row.rating !== undefined ? Number(row.rating) : null,
     baseFeeNote: row.base_fee_note,
-    startingTotalInr: fromPaise(startingTotalPaise) ?? 0,
-    avgConvenienceFeeInr: fromPaise(row.avg_convenience_fee_paise) ?? 0,
-    screenCount: row.screen_count !== null ? Number(row.screen_count) : 0,
+    startingTotalInr: fromPaise(startingTotalPaise),
+    avgConvenienceFeeInr: fromPaise(row.avg_convenience_fee_paise),
+    screenCount:
+      row.screen_count !== null && row.screen_count !== undefined
+        ? Number(row.screen_count)
+        : null,
     isDemo: Boolean(row.is_demo),
     sourceMeta: buildSourceMeta(
       {

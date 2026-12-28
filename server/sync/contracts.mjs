@@ -7,15 +7,26 @@ export const SCHEDULE_STATUS_VALUES = new Set([
 ]);
 export const CANONICAL_FORMATS = new Set([
   '2D',
+  '3D',
   'IMAX',
+  '3D IMAX',
   'Dolby Atmos',
   '4DX',
   'Laser',
   'Gold Class',
+  'ScreenX',
+  'Onyx',
+  'ICE',
 ]);
 export const SHOWTIME_PERIODS = new Set(['Morning', 'Matinee', 'Evening', 'Night']);
 export const SEAT_TIERS = new Set(['Classic', 'Prime', 'Executive', 'Recliner']);
-export const AVAILABILITY_VALUES = new Set(['available', 'filling_fast', 'limited']);
+export const AVAILABILITY_VALUES = new Set([
+  'available',
+  'filling_fast',
+  'limited',
+  'sold_out',
+  'unknown',
+]);
 export const DATA_SOURCES = new Set(['demo', 'provider']);
 
 /**
