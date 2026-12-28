@@ -1,5 +1,6 @@
 import { createAbortError } from './cinemaAdapter';
 import type {
+  AuditLogsResponse,
   CanonicalMoviesResponse,
   PendingReviewsResponse,
   ReviewDecisionRequest,
@@ -59,8 +60,8 @@ async function requestReviewApi<T extends { isDemo?: boolean }>(
   if (!token) {
     throw new MetadataReviewApiError({
       status: 401,
-      code: 'TOKEN_REQUIRED',
-      message: 'Enter a reviewer token to access the manual review API.',
+      code: 'SESSION_REQUIRED',
+      message: 'Sign in to access the manual review API.',
     });
   }
 
@@ -261,5 +262,29 @@ export function submitReviewDecision(
     ...options,
     method: 'POST',
     body: validated,
+  });
+}
+
+export function fetchAuditLogs(
+  options: ReviewRequestOptions & { action?: string; actorEmail?: string; limit?: number }
+): Promise<AuditLogsResponse> {
+  const trimmedEmail = (options.actorEmail ?? '').trim();
+  if (trimmedEmail.length > 254) {
+    return Promise.reject(
+      new MetadataReviewApiError({
+        status: 400,
+        code: 'INVALID_EMAIL_FILTER',
+        message: 'Actor email filter must be at most 254 characters.',
+      })
+    );
+  }
+  return requestReviewApi<AuditLogsResponse>('/audit-logs', {
+    ...options,
+    method: 'GET',
+    params: {
+      action: options.action?.trim() || undefined,
+      actorEmail: trimmedEmail || undefined,
+      limit: options.limit ?? 50,
+    },
   });
 }
