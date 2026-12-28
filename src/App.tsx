@@ -38,6 +38,11 @@ const DealsPage = lazy(() =>
 const SavedPage = lazy(() =>
   import('./pages/SavedPage').then((m) => ({ default: m.SavedPage }))
 );
+const MetadataPreviewPage = lazy(() =>
+  import('./pages/MetadataPreviewPage').then((m) => ({ default: m.MetadataPreviewPage }))
+);
+
+const ENABLE_METADATA_PREVIEW = import.meta.env?.VITE_ENABLE_METADATA_PREVIEW === 'true';
 
 function ScrollManager() {
   const { pathname, hash } = useRouterLocation();
@@ -69,6 +74,9 @@ function AnimatedRoutes() {
             <Route path="/cinemas/:id" element={<CinemaDetailPage />} />
             <Route path="/deals" element={<DealsPage />} />
             <Route path="/saved" element={<SavedPage />} />
+            {ENABLE_METADATA_PREVIEW && (
+              <Route path="/metadata-preview" element={<MetadataPreviewPage />} />
+            )}
             <Route path="*" element={<HomePage />} />
           </Routes>
         </AnimatePresence>
