@@ -946,6 +946,207 @@ async function main() {
     }
     pass('Phase 6A AbortSignal', 'demoAdapter, mockHarness mid-flight, httpAdapter cancel vs 504 & live meta');
 
+    // --- STAGE B: Metadata Preview UI & Client ---
+    const { fetchMetadataPreview, MetadataPreviewError } = await vite.ssrLoadModule(
+      '/src/services/metadataPreviewClient.ts'
+    );
+    const origFetchPreview = globalThis.fetch;
+    try {
+      // 1. Fresh 200 payload
+      globalThis.fetch = async () =>
+        new Response(
+          JSON.stringify({
+            providerName: 'tmdb',
+            dataSource: 'provider',
+            isDemo: false,
+            fetchedAt: '2026-12-27T12:00:00.000Z',
+            attributionText:
+              'This product uses the TMDB API but is not endorsed or certified by TMDB.',
+            attributionUrl: 'https://www.themoviedb.org/',
+            movies: [
+              {
+                externalId: '12345',
+                movieKey: 'tmdb-12345',
+                slug: 'sample-tmdb-12345',
+                title: 'Sample External Film',
+                tagline: '',
+                overview: '',
+                releaseDate: '2026-12-10',
+                releaseStatus: 'now_showing',
+                genres: ['Drama'],
+                originalLanguage: 'hi',
+                primaryLanguage: 'Hindi',
+                languages: ['Hindi'],
+                posterPath: null,
+                backdropPath: null,
+                posterUrl: null,
+                backdropUrl: null,
+                rating: null,
+                durationMinutes: null,
+                certification: null,
+                director: '',
+                cast: [],
+                dataSource: 'provider',
+                isDemo: false,
+                providerName: 'tmdb',
+              },
+            ],
+            duplicatesSkipped: 0,
+            invalidRecords: [],
+            sourceMeta: {
+              isDemo: false,
+              providerName: 'tmdb',
+              fetchedAt: '2026-12-27T12:00:00.000Z',
+              isStale: false,
+              attributionText:
+                'This product uses the TMDB API but is not endorsed or certified by TMDB.',
+              attributionUrl: 'https://www.themoviedb.org/',
+              pricingCompleteness: 'none',
+            },
+            cache: { hit: true, ttlMs: 900000, isStale: false },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      const okPreview = await fetchMetadataPreview({ baseUrl: 'http://127.0.0.1:8787/api' });
+      assert(
+        okPreview.isDemo === false &&
+          okPreview.cache.hit === true &&
+          okPreview.movies.length === 1 &&
+          okPreview.movies[0].certification === null &&
+          okPreview.movies[0].durationMinutes === null,
+        'Stage B: preview client failed to preserve exact nullable fields',
+        errors
+      );
+
+      // 2. Unconfigured 501
+      globalThis.fetch = async () =>
+        new Response(
+          JSON.stringify({
+            error: 'MISSING_CREDENTIALS',
+            message: 'TMDB integration disabled.',
+            isDemo: false,
+            isStale: true,
+            fetchedAt: null,
+          }),
+          { status: 501, headers: { 'Content-Type': 'application/json' } }
+        );
+      let got501 = false;
+      try {
+        await fetchMetadataPreview({ baseUrl: 'http://127.0.0.1:8787/api' });
+      } catch (e) {
+        got501 = e instanceof MetadataPreviewError && e.isUnconfigured && e.isStale && e.fetchedAt === null;
+      }
+      assert(got501, 'Stage B: expected 501 unconfigured MetadataPreviewError', errors);
+
+      // 3. Stale 503 preserves previous fetchedAt
+      globalThis.fetch = async () =>
+        new Response(
+          JSON.stringify({
+            error: 'UPSTREAM_ERROR',
+            message: 'Refresh failed.',
+            isDemo: false,
+            isStale: true,
+            fetchedAt: '2026-12-27T11:30:00.000Z',
+          }),
+          { status: 503, headers: { 'Content-Type': 'application/json' } }
+        );
+      let gotStale503 = false;
+      try {
+        await fetchMetadataPreview({ baseUrl: 'http://127.0.0.1:8787/api' });
+      } catch (e) {
+        gotStale503 =
+          e instanceof MetadataPreviewError &&
+          e.status === 503 &&
+          e.isStale === true &&
+          e.fetchedAt === '2026-12-27T11:30:00.000Z';
+      }
+      assert(gotStale503, 'Stage B: stale error must preserve previous fetchedAt', errors);
+
+      // 4. Unexpected demo/bad payload rejected (never silently renders demo data)
+      globalThis.fetch = async () =>
+        new Response(JSON.stringify({ isDemo: true, movies: [] }), { status: 200 });
+      let rejectedDemoPayload = false;
+      try {
+        await fetchMetadataPreview({ baseUrl: 'http://127.0.0.1:8787/api' });
+      } catch (e) {
+        rejectedDemoPayload = e instanceof MetadataPreviewError && e.status === 502;
+      }
+      assert(rejectedDemoPayload, 'Stage B: preview client must reject isDemo=true payloads', errors);
+
+      // 5. Caller abort vs timeout (504)
+      globalThis.fetch = async (_url, init) =>
+        new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            'abort',
+            () => {
+              const err = new Error('aborted');
+              err.name = 'AbortError';
+              reject(err);
+            },
+            { once: true }
+          );
+        });
+      const previewAbort = new AbortController();
+      setTimeout(() => previewAbort.abort(), 20);
+      let previewAborted = false;
+      try {
+        await fetchMetadataPreview({
+          baseUrl: 'http://127.0.0.1:8787/api',
+          signal: previewAbort.signal,
+          timeoutMs: 1000,
+        });
+      } catch (e) {
+        previewAborted = isAbortError(e) && !(e instanceof MetadataPreviewError);
+      }
+      assert(previewAborted, 'Stage B: caller abort must rethrow AbortError', errors);
+
+      let previewTimedOut = false;
+      try {
+        await fetchMetadataPreview({
+          baseUrl: 'http://127.0.0.1:8787/api',
+          timeoutMs: 20,
+        });
+      } catch (e) {
+        previewTimedOut = e instanceof MetadataPreviewError && e.status === 504 && e.isStale;
+      }
+      assert(previewTimedOut, 'Stage B: timeout must throw MetadataPreviewError(504, isStale)', errors);
+    } finally {
+      globalThis.fetch = origFetchPreview;
+    }
+
+    // Static checks for honesty labels, feature flag gating, and zero secrets/booking fields
+    const previewCardSrc = fs.readFileSync(
+      path.join(projectRoot, 'src/components/metadata/MetadataPreviewCard.tsx'),
+      'utf8'
+    );
+    const previewPageSrc = fs.readFileSync(
+      path.join(projectRoot, 'src/pages/MetadataPreviewPage.tsx'),
+      'utf8'
+    );
+    const appSrc = fs.readFileSync(path.join(projectRoot, 'src/App.tsx'), 'utf8');
+    assert(
+      previewCardSrc.includes('Not provided') &&
+        previewCardSrc.includes('Unverified') &&
+        previewCardSrc.includes('Metadata Only') &&
+        !/finalPayable|basePrice|convenienceFee|ticketPrice|Book Now|₹/.test(previewCardSrc),
+      'Stage B: MetadataPreviewCard missing honest labels or contains pricing/booking fields',
+      errors
+    );
+    assert(
+      previewPageSrc.includes('SourceAttribution') &&
+        previewPageSrc.includes('DataErrorState') &&
+        previewPageSrc.includes('AbortController'),
+      'Stage B: MetadataPreviewPage missing attribution, error state, or AbortController',
+      errors
+    );
+    assert(
+      appSrc.includes("VITE_ENABLE_METADATA_PREVIEW === 'true'") &&
+        appSrc.includes('ENABLE_METADATA_PREVIEW &&'),
+      'Stage B: /metadata-preview route must stay disabled by default behind feature flag',
+      errors
+    );
+    pass('Stage B Metadata Preview', 'Client 200/501/stale-503/502/abort/504, honest labels & flag-gated route');
+
     console.log('--- CINECOMPARE AUTOMATED TEST REPORT ---');
     for (const r of results) {
       console.log(`PASS  ${r.label}${r.detail ? ` — ${r.detail}` : ''}`);
