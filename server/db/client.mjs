@@ -38,7 +38,8 @@ export function shouldUseSsl(connectionString) {
     const isLocal = host === 'localhost' || host === '127.0.0.1' || host === '::1';
     return isLocal ? false : { rejectUnauthorized: true };
   } catch {
-    return false;
+    // Fail closed if the connection string cannot be parsed cleanly.
+    return { rejectUnauthorized: true };
   }
 }
 
