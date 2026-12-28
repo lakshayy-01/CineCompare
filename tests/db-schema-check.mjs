@@ -37,8 +37,8 @@ async function runStaticChecks(results, errors) {
   const migrationPrefixes = migrations.map((m) => m.version.split('_')[0]);
   const uniquePrefixes = new Set(migrationPrefixes);
   assert(
-    migrations.length >= 7,
-    `Expected >=7 SQL migrations (001..007), found ${migrations.length}`,
+    migrations.length >= 8,
+    `Expected >=8 SQL migrations (001..008), found ${migrations.length}`,
     errors
   );
   assert(
@@ -68,6 +68,10 @@ async function runStaticChecks(results, errors) {
   );
   const mig007Sql = fs.readFileSync(
     path.join(projectRoot, 'server/db/migrations/007_admin_auth_and_audit.sql'),
+    'utf8'
+  );
+  const mig008Sql = fs.readFileSync(
+    path.join(projectRoot, 'server/db/migrations/008_provider_inventory_readiness.sql'),
     'utf8'
   );
   const repoSource = fs.readFileSync(
@@ -194,6 +198,72 @@ async function runStaticChecks(results, errors) {
     errors
   );
   results.push({ label: 'DB Migration 007 Static', detail: 'admin_users, hashed admin_sessions, append-only admin_audit_logs trigger, reviewed_by_user_id FK' });
+
+  // Verify Migration 008 widens showtimes.format & showtimes.availability safely
+  const requiredFormats008 = ["'3D'", "'3D IMAX'", "'ScreenX'", "'Onyx'", "'ICE'"];
+  const requiredAvail008 = ["'available'", "'filling_fast'", "'limited'", "'sold_out'", "'unknown'"];
+  assert(
+    mig008Sql.includes('showtimes_format_chk') &&
+      mig008Sql.includes('showtimes_availability_chk') &&
+      requiredFormats008.every((f) => mig008Sql.includes(f)) &&
+      requiredAvail008.every((a) => mig008Sql.includes(a)) &&
+      !forbidden.test(mig008Sql),
+    'Migration 008 missing widened format (3D/3D IMAX/ScreenX/Onyx/ICE) or availability (sold_out/unknown) constraints',
+    errors
+  );
+  results.push({ label: 'DB Migration 008 Static', detail: 'Widened showtimes.format (incl. 3D/3D IMAX/ScreenX/Onyx/ICE) & availability (incl. sold_out/unknown)' });
+
+  // Verify repository.mjs preserves NULL rating, startingTotalInr, avgConvenienceFeeInr, screenCount
+  const mockNullPool = {
+    async query(sql) {
+      if (sql.includes('FROM cities')) {
+        return { rows: [{ id: 'c-1', city_key: 'delhi', name: 'Delhi', lat: 28.6139, lng: 77.209 }] };
+      }
+      if (sql.includes('FROM cinemas')) {
+        return {
+          rows: [
+            {
+              id: 'cin-1',
+              cinema_key: 'prov-cin-1',
+              name: 'Provider Cinema',
+              brand: null,
+              is_brand_verified: false,
+              address: null,
+              area: 'Saket',
+              city_key: 'delhi',
+              lat: 28.5245,
+              lng: 77.2066,
+              formats: ['3D'],
+              amenities: [],
+              rating: null,
+              base_fee_note: '',
+              avg_convenience_fee_paise: null,
+              screen_count: null,
+              is_demo: false,
+              provider_name: 'partner-x',
+              last_synced_at: '2026-12-28T10:00:00.000Z',
+              updated_at: '2026-12-28T10:00:00.000Z',
+              attribution_text: 'Partner X data',
+              attribution_url: 'https://partner-x.example/',
+            },
+          ],
+        };
+      }
+      return { rows: [] };
+    },
+  };
+  const nullRepo = createCinemaDbRepository(mockNullPool, { dataSource: 'provider' });
+  const nullCinemas = await nullRepo.getCinemasByCity({ cityId: 'delhi' });
+  assert(
+    nullCinemas.length === 1 &&
+      nullCinemas[0].rating === null &&
+      nullCinemas[0].startingTotalInr === null &&
+      nullCinemas[0].avgConvenienceFeeInr === null &&
+      nullCinemas[0].screenCount === null,
+    `repository.mjs coerced nullable cinema fields to 0: ${JSON.stringify(nullCinemas[0])}`,
+    errors
+  );
+  results.push({ label: 'DB Repository Null Preservation', detail: 'rating, startingTotalInr, avgConvenienceFeeInr & screenCount stay null (no 0 fallback)' });
 
   // Verify client guards & SSL policy (no DB creds required)
   assert(resolveDbDataScope('demo') === 'demo' && resolveDbDataScope('provider') === 'provider', 'Scope parser failed', errors);
@@ -621,6 +691,52 @@ async function runLivePostgresTests(results, errors) {
       'Migration 007 must only apply once and be skipped on subsequent runMigrations()',
       errors
     );
+    assert(
+      !rerun.applied?.includes('008_provider_inventory_readiness.sql'),
+      'Migration 008 must only apply once and be skipped on subsequent runMigrations()',
+      errors
+    );
+
+    // Confirm Migration 008 accepts '3D', '3D IMAX', 'sold_out', 'unknown'
+    await pool.query(
+      `INSERT INTO showtimes (
+         slot_key, movie_id, cinema_id, city_id, show_date, starts_at, display_time,
+         period, language, format, raw_format, seat_tier,
+         pricing_completeness, base_price_paise, convenience_fee_paise, tax_paise, final_payable_paise,
+         availability, schedule_status, data_source, is_demo, provider_name
+       ) VALUES (
+         'mig008-3d-sold-out', $1, $2, $3, '2026-12-21', '2026-12-21T16:00:00Z', '09:30 PM',
+         'Night', 'Tamil', '3D', '3D Digital', 'Classic',
+         'base_only', 24000, NULL, NULL, NULL,
+         'sold_out', 'scheduled', 'provider', FALSE, 'test-provider-a'
+       ), (
+         'mig008-3d-imax-unknown', $1, $2, $3, '2026-12-21', '2026-12-21T17:00:00Z', '10:30 PM',
+         'Night', 'Tamil', '3D IMAX', 'IMAX 3D', 'Prime',
+         'none', NULL, NULL, NULL, NULL,
+         'unknown', 'scheduled', 'provider', FALSE, 'test-provider-a'
+       )`,
+      [pMovieId, pCinemaId, pCityId]
+    );
+    let rejectedBadFormat = false;
+    try {
+      await pool.query(
+        `INSERT INTO showtimes (
+           slot_key, movie_id, cinema_id, city_id, show_date, starts_at, display_time,
+           period, language, format, seat_tier,
+           pricing_completeness, base_price_paise, convenience_fee_paise, tax_paise, final_payable_paise,
+           availability, schedule_status, data_source, is_demo, provider_name
+         ) VALUES (
+           'mig008-bad-fmt', $1, $2, $3, '2026-12-21', '2026-12-21T18:00:00Z', '11:30 PM',
+           'Night', 'Tamil', 'HOLOGRAM_9D', 'Classic',
+           'none', NULL, NULL, NULL, NULL,
+           'unknown', 'scheduled', 'provider', FALSE, 'test-provider-a'
+         )`,
+        [pMovieId, pCinemaId, pCityId]
+      );
+    } catch {
+      rejectedBadFormat = true;
+    }
+    assert(rejectedBadFormat, 'Migration 008 must reject unknown showtimes.format values', errors);
 
     // Clean up test provider rows
     await pool.query(`DELETE FROM showtimes WHERE data_source = 'provider' AND provider_name IN ('test-provider', 'test-provider-a', 'test-provider-b', 'test-provider-c')`);

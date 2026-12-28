@@ -1,7 +1,15 @@
 import type { CinemaDataAdapter } from '../services/cinemaAdapter';
-import type { AvailabilityStatus, ScreenFormat, SelectedComparisonItem } from '../types/cinecompare';
+import type {
+  AvailabilityStatus,
+  PricingCompleteness,
+  ScheduleStatus,
+  ScreenFormat,
+  SelectedComparisonItem,
+  SourceMeta,
+} from '../types/cinecompare';
 import { isPastDateKey, isValidIsoDateKey } from './dates';
-import { calculateDemoPricing, clampTicketQuantity } from './pricing';
+import { calculateDemoPricing, clampTicketQuantity, resolveSlotPricing } from './pricing';
+import { hasProviderIndicators, sanitizeHttpsUrl } from './source';
 
 export const MAX_COMPARE_ITEMS = 4;
 
@@ -19,17 +27,63 @@ export interface PersistedCompareState {
   ticketCount: number;
 }
 
-const VALID_AVAILABILITY = new Set<AvailabilityStatus>(['available', 'filling_fast', 'limited']);
+const VALID_AVAILABILITY = new Set<AvailabilityStatus>([
+  'available',
+  'filling_fast',
+  'limited',
+  'sold_out',
+  'unknown',
+]);
 const VALID_FORMATS = new Set<ScreenFormat>([
   '2D',
+  '3D',
   'IMAX',
+  '3D IMAX',
   'Dolby Atmos',
   '4DX',
   'Laser',
   'Gold Class',
+  'ScreenX',
+  'Onyx',
+  'ICE',
+]);
+const VALID_COMPLETENESS = new Set<PricingCompleteness>(['full', 'base_only', 'none']);
+const VALID_SCHEDULE_STATUS = new Set<ScheduleStatus>([
+  'scheduled',
+  'cancelled',
+  'expired',
+  'removed_from_feed',
 ]);
 const VALID_PERIODS = new Set(['Morning', 'Matinee', 'Evening', 'Night']);
 const VALID_TIERS = new Set(['Classic', 'Prime', 'Executive', 'Recliner']);
+
+function toOptionalNonNegativeNumber(val: unknown): number | null {
+  return typeof val === 'number' && Number.isFinite(val) && val >= 0 ? val : null;
+}
+
+function sanitizeSourceMeta(raw: unknown): SourceMeta | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const obj = raw as Record<string, unknown>;
+  if (
+    typeof obj.isDemo !== 'boolean' ||
+    !isNonEmptyString(obj.providerName) ||
+    !isNonEmptyString(obj.fetchedAt) ||
+    typeof obj.isStale !== 'boolean'
+  ) {
+    return undefined;
+  }
+  return {
+    isDemo: obj.isDemo,
+    providerName: obj.providerName,
+    fetchedAt: obj.fetchedAt,
+    isStale: obj.isStale,
+    attributionText: isNonEmptyString(obj.attributionText) ? obj.attributionText : null,
+    attributionUrl: sanitizeHttpsUrl(obj.attributionUrl),
+    pricingCompleteness: VALID_COMPLETENESS.has(obj.pricingCompleteness as PricingCompleteness)
+      ? (obj.pricingCompleteness as PricingCompleteness)
+      : undefined,
+  };
+}
 
 function isNonEmptyString(val: unknown): val is string {
   return typeof val === 'string' && val.trim().length > 0;
@@ -40,8 +94,10 @@ function isSafeToken(val: string): boolean {
 }
 
 /**
- * Safely validates and normalizes a persisted comparison item from localStorage,
- * recomputing demo taxes & final total via `calculateDemoPricing()`.
+ * Safely validates and normalizes a persisted comparison item from localStorage.
+ * - Demo records recompute taxes & final total via `calculateDemoPricing()`.
+ * - Provider records preserve nullable pricing fields (`full`/`base_only`/`none`)
+ *   verbatim and NEVER apply demo GST.
  */
 export function sanitizeComparisonItem(raw: unknown): SelectedComparisonItem | null {
   if (!raw || typeof raw !== 'object') return null;
@@ -73,12 +129,6 @@ export function sanitizeComparisonItem(raw: unknown): SelectedComparisonItem | n
   if (
     !isNonEmptyString(slotObj.id) ||
     !isNonEmptyString(slotObj.time) ||
-    typeof slotObj.basePriceInr !== 'number' ||
-    !Number.isFinite(slotObj.basePriceInr) ||
-    slotObj.basePriceInr < 0 ||
-    typeof slotObj.convenienceFeeInr !== 'number' ||
-    !Number.isFinite(slotObj.convenienceFeeInr) ||
-    slotObj.convenienceFeeInr < 0 ||
     !VALID_AVAILABILITY.has(slotObj.availability as AvailabilityStatus) ||
     !VALID_FORMATS.has(slotObj.format as ScreenFormat) ||
     !VALID_PERIODS.has(slotObj.period as string) ||
@@ -87,13 +137,128 @@ export function sanitizeComparisonItem(raw: unknown): SelectedComparisonItem | n
     return null;
   }
 
-  const pricing = calculateDemoPricing(slotObj.basePriceInr, slotObj.convenienceFeeInr);
+  const sourceMeta = sanitizeSourceMeta(obj.sourceMeta);
+  const rawSlotProviderHints = hasProviderIndicators({
+    providerName: isNonEmptyString(slotObj.providerName) ? slotObj.providerName : undefined,
+    pricingCompleteness: VALID_COMPLETENESS.has(slotObj.pricingCompleteness as PricingCompleteness)
+      ? (slotObj.pricingCompleteness as PricingCompleteness)
+      : undefined,
+    pricingDetails:
+      slotObj.pricingDetails && typeof slotObj.pricingDetails === 'object'
+        ? (slotObj.pricingDetails as SelectedComparisonItem['slot']['pricingDetails'])
+        : undefined,
+  });
+  const isDemo =
+    sourceMeta
+      ? sourceMeta.isDemo
+      : typeof obj.isDemo === 'boolean'
+        ? obj.isDemo
+        : !rawSlotProviderHints;
+
   const posterUrl =
     obj.moviePosterUrl === null
       ? null
       : isNonEmptyString(obj.moviePosterUrl)
         ? obj.moviePosterUrl
         : null;
+
+  const bookingUrl = sanitizeHttpsUrl(slotObj.bookingUrl);
+  const scheduleStatus = VALID_SCHEDULE_STATUS.has(slotObj.scheduleStatus as ScheduleStatus)
+    ? (slotObj.scheduleStatus as ScheduleStatus)
+    : undefined;
+  const providerName = isNonEmptyString(slotObj.providerName) ? slotObj.providerName : undefined;
+  const rawFormat = isNonEmptyString(slotObj.rawFormat) ? slotObj.rawFormat : null;
+  const rawDetails =
+    slotObj.pricingDetails && typeof slotObj.pricingDetails === 'object'
+      ? (slotObj.pricingDetails as Record<string, unknown>)
+      : null;
+
+  if (isDemo) {
+    if (
+      typeof slotObj.basePriceInr !== 'number' ||
+      !Number.isFinite(slotObj.basePriceInr) ||
+      slotObj.basePriceInr < 0 ||
+      typeof slotObj.convenienceFeeInr !== 'number' ||
+      !Number.isFinite(slotObj.convenienceFeeInr) ||
+      slotObj.convenienceFeeInr < 0
+    ) {
+      return null;
+    }
+
+    const pricing = calculateDemoPricing(slotObj.basePriceInr, slotObj.convenienceFeeInr);
+    return {
+      key: obj.key,
+      movieId: obj.movieId,
+      movieTitle: obj.movieTitle,
+      moviePosterUrl: posterUrl,
+      movieSlug: obj.movieSlug,
+      language: obj.language,
+      cinemaId: obj.cinemaId,
+      cinemaName: obj.cinemaName,
+      cinemaArea: obj.cinemaArea,
+      cityId: obj.cityId,
+      distanceKm: obj.distanceKm,
+      dateKey: obj.dateKey,
+      isDemo: true,
+      sourceMeta,
+      slot: {
+        id: slotObj.id,
+        time: slotObj.time,
+        period: slotObj.period as SelectedComparisonItem['slot']['period'],
+        format: slotObj.format as ScreenFormat,
+        screenLabel: isNonEmptyString(slotObj.screenLabel) ? slotObj.screenLabel : undefined,
+        seatTier: slotObj.seatTier as SelectedComparisonItem['slot']['seatTier'],
+        basePriceInr: pricing.basePriceInr,
+        convenienceFeeInr: pricing.convenienceFeeInr,
+        taxesInr: pricing.taxesInr,
+        finalPayableInr: pricing.finalPayableInr,
+        pricingCompleteness: 'full',
+        availability: slotObj.availability as AvailabilityStatus,
+        seatsNote: isNonEmptyString(slotObj.seatsNote)
+          ? slotObj.seatsNote
+          : 'Demo schedule label',
+        providerName,
+        rawFormat,
+        bookingUrl,
+        scheduleStatus,
+      },
+    };
+  }
+
+  // Provider record: preserve nullable pricing fields and NEVER apply 18% demo GST.
+  const basePriceInr = toOptionalNonNegativeNumber(slotObj.basePriceInr);
+  const convenienceFeeInr = toOptionalNonNegativeNumber(slotObj.convenienceFeeInr);
+  const taxesInr = toOptionalNonNegativeNumber(slotObj.taxesInr);
+  const finalPayableInr = toOptionalNonNegativeNumber(slotObj.finalPayableInr);
+  const rawCompleteness = VALID_COMPLETENESS.has(slotObj.pricingCompleteness as PricingCompleteness)
+    ? (slotObj.pricingCompleteness as PricingCompleteness)
+    : undefined;
+  const resolved = resolveSlotPricing(
+    {
+      basePriceInr,
+      convenienceFeeInr,
+      taxesInr,
+      finalPayableInr,
+      pricingCompleteness: rawCompleteness,
+      pricingDetails: rawDetails
+        ? {
+            completeness: VALID_COMPLETENESS.has(rawDetails.completeness as PricingCompleteness)
+              ? (rawDetails.completeness as PricingCompleteness)
+              : 'none',
+            currency: isNonEmptyString(rawDetails.currency) ? rawDetails.currency : 'INR',
+            basePriceInr: toOptionalNonNegativeNumber(rawDetails.basePriceInr),
+            convenienceFeeInr: toOptionalNonNegativeNumber(rawDetails.convenienceFeeInr),
+            taxesInr: toOptionalNonNegativeNumber(rawDetails.taxesInr),
+            finalPayableInr: toOptionalNonNegativeNumber(rawDetails.finalPayableInr),
+            feeSourceNote: isNonEmptyString(rawDetails.feeSourceNote)
+              ? rawDetails.feeSourceNote
+              : null,
+          }
+        : undefined,
+    },
+    1,
+    false
+  );
 
   return {
     key: obj.key,
@@ -108,6 +273,8 @@ export function sanitizeComparisonItem(raw: unknown): SelectedComparisonItem | n
     cityId: obj.cityId,
     distanceKm: obj.distanceKm,
     dateKey: obj.dateKey,
+    isDemo: false,
+    sourceMeta,
     slot: {
       id: slotObj.id,
       time: slotObj.time,
@@ -115,14 +282,26 @@ export function sanitizeComparisonItem(raw: unknown): SelectedComparisonItem | n
       format: slotObj.format as ScreenFormat,
       screenLabel: isNonEmptyString(slotObj.screenLabel) ? slotObj.screenLabel : undefined,
       seatTier: slotObj.seatTier as SelectedComparisonItem['slot']['seatTier'],
-      basePriceInr: pricing.basePriceInr,
-      convenienceFeeInr: pricing.convenienceFeeInr,
-      taxesInr: pricing.taxesInr,
-      finalPayableInr: pricing.finalPayableInr,
+      basePriceInr: resolved.perTicket.basePriceInr,
+      convenienceFeeInr: resolved.perTicket.convenienceFeeInr,
+      taxesInr: resolved.perTicket.taxesInr,
+      finalPayableInr: resolved.perTicket.finalPayableInr,
+      pricingCompleteness: resolved.completeness,
+      pricingDetails: {
+        completeness: resolved.completeness,
+        currency: resolved.perTicket.currency,
+        basePriceInr: resolved.perTicket.basePriceInr,
+        convenienceFeeInr: resolved.perTicket.convenienceFeeInr,
+        taxesInr: resolved.perTicket.taxesInr,
+        finalPayableInr: resolved.perTicket.finalPayableInr,
+        feeSourceNote: resolved.perTicket.feeSourceNote,
+      },
       availability: slotObj.availability as AvailabilityStatus,
-      seatsNote: isNonEmptyString(slotObj.seatsNote)
-        ? slotObj.seatsNote
-        : 'Demo schedule label',
+      seatsNote: isNonEmptyString(slotObj.seatsNote) ? slotObj.seatsNote : '',
+      providerName,
+      rawFormat,
+      bookingUrl,
+      scheduleStatus,
     },
   };
 }
@@ -306,7 +485,8 @@ export async function hydrateSharedComparisonItems(
       }
       seenKeys.add(key);
 
-      const pricing = calculateDemoPricing(slot.basePriceInr, slot.convenienceFeeInr);
+      const offerIsDemo = offer.sourceMeta?.isDemo ?? offer.isDemo;
+      const resolved = resolveSlotPricing(slot, 1, offerIsDemo);
       items.push({
         key,
         movieId: movie.id,
@@ -320,12 +500,16 @@ export async function hydrateSharedComparisonItems(
         cityId: offer.cityId,
         distanceKm: offer.distanceKm,
         dateKey: offer.dateKey,
+        isDemo: offerIsDemo,
+        sourceMeta: offer.sourceMeta,
         slot: {
           ...slot,
-          basePriceInr: pricing.basePriceInr,
-          convenienceFeeInr: pricing.convenienceFeeInr,
-          taxesInr: pricing.taxesInr,
-          finalPayableInr: pricing.finalPayableInr,
+          basePriceInr: resolved.perTicket.basePriceInr,
+          convenienceFeeInr: resolved.perTicket.convenienceFeeInr,
+          taxesInr: resolved.perTicket.taxesInr,
+          finalPayableInr: resolved.perTicket.finalPayableInr,
+          pricingCompleteness: resolved.completeness,
+          bookingUrl: sanitizeHttpsUrl(slot.bookingUrl),
         },
       });
     } catch (err) {

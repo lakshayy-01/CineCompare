@@ -372,8 +372,9 @@ async function main() {
     'utf8'
   );
   assert(
-    attrSrc.includes('sourceMeta?.attributionText') &&
-      attrSrc.includes("startsWith('https://')") &&
+    attrSrc.includes('sourceMeta.attributionText') &&
+      attrSrc.includes('sanitizeHttpsUrl') &&
+      attrSrc.includes('rel="noopener noreferrer"') &&
       !attrSrc.includes('TMDB_API_READ_TOKEN'),
     'SourceAttribution safety check failed',
     errors

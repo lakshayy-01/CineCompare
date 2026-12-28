@@ -4,7 +4,7 @@ import { ArrowRight, Bookmark, Calendar, Star } from 'lucide-react';
 import type { Movie } from '../../types/cinecompare';
 import { useLocation } from '../../context/LocationContext';
 import { useWatchlist } from '../../context/WatchlistContext';
-import { formatInr, formatRuntime } from '../../utils/format';
+import { formatCertification, formatInr, formatRuntime } from '../../utils/format';
 import { MoviePoster } from './MoviePoster';
 
 interface MovieCardProps {
@@ -63,7 +63,7 @@ export function MovieCard({ movie, index = 0 }: MovieCardProps) {
             </span>
           ) : (
             <span className="rounded-full border border-white/15 bg-[#06070B]/70 px-2.5 py-1 text-[10px] font-medium text-[#C6CDE0] backdrop-blur-md">
-              {movie.certification}
+              {formatCertification(movie.certification)}
             </span>
           )}
         </div>

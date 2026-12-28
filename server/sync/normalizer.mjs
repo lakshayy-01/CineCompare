@@ -54,7 +54,14 @@ export function toSlug(input) {
 
 /**
  * Normalizes a partner screen/format label into CineCompare's canonical ScreenFormat
- * while always preserving the original raw string in `rawFormat`.
+ * while always preserving the exact original raw string in `rawFormat`.
+ *
+ * NOTE ON COMBINED FORMATS:
+ * Because `format` is a single canonical `ScreenFormat` value, `'IMAX 3D'` maps to
+ * `'3D IMAX'` and standalone `'3D'` stays `'3D'`. Other multi-attribute labels such
+ * as `'Dolby Atmos 3D'`, `'4DX 3D'`, `'3D Laser'`, or `'Gold Class 3D'` normalize to
+ * their primary experience format (`'Dolby Atmos'`, `'4DX'`, `'Laser'`, `'Gold Class'`),
+ * while the full original label is ALWAYS preserved verbatim in `rawFormat`.
  */
 export function normalizeFormat(rawInput) {
   const rawFormat = typeof rawInput === 'string' && rawInput.trim() ? rawInput.trim() : null;
@@ -65,19 +72,26 @@ export function normalizeFormat(rawInput) {
     return { format: rawFormat, rawFormat, warning: null };
   }
   const upper = rawFormat.toUpperCase();
+  if (upper.includes('IMAX') && upper.includes('3D')) {
+    return { format: '3D IMAX', rawFormat, warning: null };
+  }
   if (upper.includes('IMAX')) return { format: 'IMAX', rawFormat, warning: null };
   if (upper.includes('4DX') || upper.includes('MX4D')) return { format: '4DX', rawFormat, warning: null };
   if (upper.includes('ATMOS')) return { format: 'Dolby Atmos', rawFormat, warning: null };
+  if (upper.includes('SCREENX') || upper.includes('SCREEN X')) {
+    return { format: 'ScreenX', rawFormat, warning: null };
+  }
+  if (upper.includes('ONYX')) return { format: 'Onyx', rawFormat, warning: null };
+  if (/\bICE\b/.test(upper)) return { format: 'ICE', rawFormat, warning: null };
   if (upper.includes('LASER')) return { format: 'Laser', rawFormat, warning: null };
   if (upper.includes('GOLD') || upper.includes('RECLINER') || upper.includes('LUXE') || upper.includes('VIP')) {
     return { format: 'Gold Class', rawFormat, warning: null };
   }
-  if (upper === '2D' || upper === 'STANDARD' || upper === 'REGULAR' || upper === '3D') {
-    return {
-      format: '2D',
-      rawFormat,
-      warning: upper === '3D' ? 'Mapped raw format "3D" to canonical "2D" (rawFormat preserved).' : null,
-    };
+  if (upper === '3D' || /\b3D\b/.test(upper)) {
+    return { format: '3D', rawFormat, warning: null };
+  }
+  if (upper === '2D' || upper === 'STANDARD' || upper === 'REGULAR') {
+    return { format: '2D', rawFormat, warning: null };
   }
   return {
     format: '2D',
@@ -246,7 +260,23 @@ export function normalizeShowtimeRecord(raw, context) {
   if (fmt.warning) warnings.push(fmt.warning);
 
   const seatTier = SEAT_TIERS.has(raw.seatTier) ? raw.seatTier : 'Classic';
-  const availability = AVAILABILITY_VALUES.has(raw.availability) ? raw.availability : 'available';
+  let availability = 'unknown';
+  if (AVAILABILITY_VALUES.has(raw.availability)) {
+    availability = raw.availability;
+  } else if (
+    dataSource === 'demo' &&
+    (raw.availability === undefined || raw.availability === null)
+  ) {
+    availability = 'available';
+  } else if (
+    raw.availability !== undefined &&
+    raw.availability !== null &&
+    String(raw.availability).trim() !== ''
+  ) {
+    warnings.push(
+      `Unrecognized availability "${String(raw.availability).trim()}" mapped to "unknown".`
+    );
+  }
   const scheduleStatus = SCHEDULE_STATUS_VALUES.has(raw.scheduleStatus)
     ? raw.scheduleStatus
     : 'scheduled';

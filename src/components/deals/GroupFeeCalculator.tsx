@@ -18,7 +18,7 @@ import { isAbortError } from '../../services/cinemaAdapter';
 import type { CinemaShowtimeEntry, Movie, ShowtimePeriod } from '../../types/cinecompare';
 import { toComparisonItem } from '../../utils/cinemaDiscovery';
 import { getTodayIstDateKey } from '../../utils/dates';
-import { formatInr } from '../../utils/format';
+import { formatDistanceKm, formatInr } from '../../utils/format';
 import { computeGroupFeeComparison, type GroupFeeOption } from '../../utils/groupFeeCalculator';
 import { getNowShowingInCity } from '../../utils/movieDiscovery';
 import { MAX_TICKET_QUANTITY, MIN_TICKET_QUANTITY } from '../../utils/pricing';
@@ -81,8 +81,15 @@ function OptionCard({
         </Link>
         <p className="mt-1 inline-flex items-center gap-1.5 text-xs text-[#9AA4BC]">
           <MapPin className="h-3.5 w-3.5 shrink-0 text-[#D4AF5F]" />
-          {option.entry.cinema.area} ·{' '}
-          <span className="tabular-nums">{option.entry.cinema.distanceKm.toFixed(1)} km</span>
+          {option.entry.cinema.area}
+          {formatDistanceKm(option.entry.cinema.distanceKm) ? (
+            <>
+              {' '}·{' '}
+              <span className="tabular-nums">
+                {formatDistanceKm(option.entry.cinema.distanceKm)}
+              </span>
+            </>
+          ) : null}
         </p>
         <div className="mt-2.5 flex flex-wrap items-center gap-2 text-[11px] text-[#C6CDE0]">
           <span className="inline-flex items-center gap-1 tabular-nums font-medium text-[#F5F6FA]">

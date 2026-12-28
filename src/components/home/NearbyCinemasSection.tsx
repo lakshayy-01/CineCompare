@@ -5,7 +5,7 @@ import { useLocation } from '../../context/LocationContext';
 import { SectionHeader } from '../ui/SectionHeader';
 import { RevealOnScroll } from '../ui/RevealOnScroll';
 import { DetectedLocationBanner } from '../ui/DetectedLocationBanner';
-import { formatInr } from '../../utils/format';
+import { formatDistanceKm, formatInr } from '../../utils/format';
 
 export function NearbyCinemasSection({ cinemas }: { cinemas: Cinema[] }) {
   const { displayLocationLabel, activeDistanceOrigin, openLocationModal } = useLocation();
@@ -74,10 +74,15 @@ export function NearbyCinemasSection({ cinemas }: { cinemas: Cinema[] }) {
                     <p className="mt-1 inline-flex items-center gap-1.5 text-xs text-[#9AA4BC]">
                       <MapPin className="h-3.5 w-3.5 shrink-0 text-[#D4AF5F]" />
                       <span>
-                        {cinema.area} ·{' '}
-                        <span className="tabular-nums font-medium text-[#D2D8E6]">
-                          {cinema.distanceKm.toFixed(1)} km
-                        </span>
+                        {cinema.area}
+                        {formatDistanceKm(cinema.distanceKm) ? (
+                          <>
+                            {' '}·{' '}
+                            <span className="tabular-nums font-medium text-[#D2D8E6]">
+                              {formatDistanceKm(cinema.distanceKm)}
+                            </span>
+                          </>
+                        ) : null}
                       </span>
                     </p>
                     {cinema.distanceOriginLabel && (
@@ -86,10 +91,12 @@ export function NearbyCinemasSection({ cinemas }: { cinemas: Cinema[] }) {
                       </p>
                     )}
                   </div>
-                  <span className="inline-flex items-center gap-1 rounded-full bg-[#D4AF5F]/12 px-2.5 py-1 text-xs font-semibold text-[#F0D59B]">
-                    <Star className="h-3 w-3 fill-[#D4AF5F] text-[#D4AF5F]" />
-                    <span className="tabular-nums">{cinema.rating.toFixed(1)}</span>
-                  </span>
+                  {cinema.rating !== null && (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-[#D4AF5F]/12 px-2.5 py-1 text-xs font-semibold text-[#F0D59B]">
+                      <Star className="h-3 w-3 fill-[#D4AF5F] text-[#D4AF5F]" />
+                      <span className="tabular-nums">{cinema.rating.toFixed(1)}</span>
+                    </span>
+                  )}
                 </div>
 
                 <div className="mt-4 flex flex-wrap gap-1.5">
@@ -111,7 +118,9 @@ export function NearbyCinemasSection({ cinemas }: { cinemas: Cinema[] }) {
                       Avg. demo fee
                     </p>
                     <p className="tabular-nums text-sm font-semibold text-[#C8D0E3]">
-                      +{formatInr(cinema.avgConvenienceFeeInr)} + tax
+                      {cinema.avgConvenienceFeeInr !== null
+                        ? `+${formatInr(cinema.avgConvenienceFeeInr)} + tax`
+                        : 'Not provided'}
                     </p>
                   </div>
                   <div className="text-right">
@@ -119,7 +128,7 @@ export function NearbyCinemasSection({ cinemas }: { cinemas: Cinema[] }) {
                       Demo total from
                     </p>
                     <p className="tabular-nums text-xl font-bold text-gold-gradient">
-                      {formatInr(cinema.startingTotalInr)}
+                      {cinema.startingTotalInr !== null ? formatInr(cinema.startingTotalInr) : '—'}
                     </p>
                   </div>
                 </div>

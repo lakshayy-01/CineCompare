@@ -21,7 +21,7 @@ import { activeAdapter } from '../services/adapterFactory';
 import { isAbortError } from '../services/cinemaAdapter';
 import type { Cinema, Movie } from '../types/cinecompare';
 import { formatDemoAddress } from '../utils/cinemaDiscovery';
-import { formatInr } from '../utils/format';
+import { formatDistanceKm, formatInr } from '../utils/format';
 import { resolveSavedItems } from '../utils/watchlist';
 
 export function SavedPage() {
@@ -353,15 +353,19 @@ export function SavedPage() {
                               Distance
                             </p>
                             <p className="tabular-nums text-sm font-medium text-[#D2D8E6]">
-                              {cinema.distanceKm.toFixed(1)} km
+                              {formatDistanceKm(cinema.distanceKm) ?? '—'}
                             </p>
                           </div>
                           <div className="text-right">
                             <p className="text-[10px] uppercase tracking-[0.14em] text-[#7D87A0]">
-                              Demo total from
+                              {(cinema.sourceMeta?.isDemo ?? cinema.isDemo)
+                                ? 'Demo total from'
+                                : 'Total from'}
                             </p>
                             <p className="tabular-nums text-xl font-bold text-gold-gradient">
-                              {formatInr(cinema.startingTotalInr)}
+                              {cinema.startingTotalInr !== null
+                                ? formatInr(cinema.startingTotalInr)
+                                : '—'}
                             </p>
                           </div>
                         </div>

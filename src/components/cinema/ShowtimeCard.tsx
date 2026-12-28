@@ -1,10 +1,12 @@
-import { Calendar, Check, Clock, Plus, Ticket } from 'lucide-react';
+import { Calendar, Check, Clock, ExternalLink, Plus, Ticket } from 'lucide-react';
 import type { CinemaShowtimeEntry } from '../../types/cinecompare';
 import { toComparisonItem } from '../../utils/cinemaDiscovery';
 import { useCompare } from '../../context/CompareContext';
 import { formatInr } from '../../utils/format';
+import { sanitizeHttpsUrl } from '../../utils/source';
 import { MoviePoster } from '../movie/MoviePoster';
 import { AvailabilityBadge } from '../compare/AvailabilityBadge';
+import { SourceAttribution } from '../ui/SourceAttribution';
 
 interface ShowtimeCardProps {
   entry: CinemaShowtimeEntry;
@@ -16,6 +18,14 @@ export function ShowtimeCard({ entry, highlightLowest = false }: ShowtimeCardPro
   const compareItem = toComparisonItem(entry);
   const pinned = isSelected(compareItem.key);
   const { slot, movie, cinema } = entry;
+  const isDemo = entry.sourceMeta?.isDemo ?? cinema.isDemo;
+  const isStale = entry.sourceMeta?.isStale === true;
+  const feeSourceNote = slot.pricingDetails?.feeSourceNote ?? null;
+  const completeness =
+    slot.pricingDetails?.completeness ??
+    slot.pricingCompleteness ??
+    (slot.finalPayableInr !== null ? 'full' : slot.basePriceInr !== null ? 'base_only' : 'none');
+  const safeBookingUrl = !isDemo ? sanitizeHttpsUrl(slot.bookingUrl) : null;
 
   return (
     <article
@@ -38,7 +48,7 @@ export function ShowtimeCard({ entry, highlightLowest = false }: ShowtimeCardPro
             </h3>
             {highlightLowest && (
               <span className="shrink-0 rounded-full bg-gold-gradient px-2 py-0.5 text-[9.5px] font-bold uppercase tracking-wider text-[#080A12]">
-                Lowest Demo Total
+                {isDemo ? 'Lowest Demo Total' : 'Lowest Total'}
               </span>
             )}
           </div>
@@ -68,7 +78,12 @@ export function ShowtimeCard({ entry, highlightLowest = false }: ShowtimeCardPro
                 {slot.screenLabel}
               </span>
             )}
-            <AvailabilityBadge status={slot.availability} compact />
+            {!isDemo && isStale && (
+              <span className="rounded-md border border-amber-400/35 bg-amber-400/12 px-2 py-0.5 text-[10px] font-medium text-[#FDE68A]">
+                Stale data
+              </span>
+            )}
+            <AvailabilityBadge status={slot.availability} compact isDemo={isDemo} />
           </div>
         </div>
       </div>
@@ -82,15 +97,17 @@ export function ShowtimeCard({ entry, highlightLowest = false }: ShowtimeCardPro
           </dd>
         </div>
         <div>
-          <dt className="text-[10px] text-[#7D87A0]">Demo Fee</dt>
+          <dt className="text-[10px] text-[#7D87A0]">{isDemo ? 'Demo Fee' : 'Convenience Fee'}</dt>
           <dd className="tabular-nums font-medium text-[#C6CDE0]">
-            +{formatInr(slot.convenienceFeeInr)}
+            {slot.convenienceFeeInr !== null
+              ? `+${formatInr(slot.convenienceFeeInr)}`
+              : 'Not provided'}
           </dd>
         </div>
         <div>
-          <dt className="text-[10px] text-[#7D87A0]">Demo Taxes</dt>
+          <dt className="text-[10px] text-[#7D87A0]">{isDemo ? 'Demo Taxes' : 'Taxes'}</dt>
           <dd className="tabular-nums font-medium text-[#C6CDE0]">
-            +{formatInr(slot.taxesInr)}
+            {slot.taxesInr !== null ? `+${formatInr(slot.taxesInr)}` : 'Not provided'}
           </dd>
         </div>
         <div className="sm:text-right">
@@ -103,12 +120,37 @@ export function ShowtimeCard({ entry, highlightLowest = false }: ShowtimeCardPro
         </div>
       </dl>
 
+      {!isDemo && completeness !== 'full' && (
+        <p className="text-[11px] text-[#9AA4BC]">
+          {feeSourceNote ??
+            (completeness === 'base_only'
+              ? 'Convenience fee and taxes verified at booking partner.'
+              : 'Pricing not provided by source.')}
+        </p>
+      )}
+      {!isDemo && <SourceAttribution sourceMeta={entry.sourceMeta} />}
+
       {/* Actions */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <span className="text-[10.5px] text-[#7D87A0]">
-          Illustrative demo pricing · Not live
+          {isDemo
+            ? 'Illustrative demo pricing · Not live'
+            : `${entry.sourceMeta?.providerName ?? slot.providerName ?? 'Provider data'}${
+                completeness === 'base_only' ? ' · Base price only' : completeness === 'none' ? ' · Pricing unavailable' : ''
+              }`}
         </span>
         <div className="flex items-center gap-2">
+          {safeBookingUrl && (
+            <a
+              href={safeBookingUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 rounded-full border border-white/12 bg-white/[0.04] px-3 py-2 text-xs font-medium text-[#D2D8E6] transition hover:border-[#D4AF5F]/45 hover:text-[#F0D59B]"
+            >
+              Partner
+              <ExternalLink className="h-3 w-3" />
+            </a>
+          )}
           <button
             type="button"
             onClick={() => toggleItem(compareItem)}
@@ -127,7 +169,7 @@ export function ShowtimeCard({ entry, highlightLowest = false }: ShowtimeCardPro
             className="bg-gold-gradient inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-xs font-semibold text-[#080A12] shadow-[0_8px_22px_-10px_rgba(212,175,95,0.65)] transition"
           >
             <Ticket className="h-3.5 w-3.5" />
-            Select Showtime (Demo)
+            {isDemo ? 'Select Showtime (Demo)' : 'Inspect Details'}
           </button>
         </div>
       </div>

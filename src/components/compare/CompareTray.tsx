@@ -3,7 +3,8 @@ import { AnimatePresence, motion } from 'framer-motion';
 import { ArrowRight, Scale, Trash2, X } from 'lucide-react';
 import { useCompare } from '../../context/CompareContext';
 import { formatInr } from '../../utils/format';
-import { calculateGroupDemoPricing } from '../../utils/pricing';
+import { resolveSlotPricing } from '../../utils/pricing';
+import { resolveIsDemo } from '../../utils/source';
 
 export function CompareTray() {
   const { items, maxItems, ticketCount, removeItem, clearAll, limitToast } = useCompare();
@@ -41,11 +42,8 @@ export function CompareTray() {
                 </span>
                 <div className="flex min-w-0 flex-1 items-center gap-2 overflow-x-auto">
                   {items.map((item) => {
-                    const group = calculateGroupDemoPricing(
-                      item.slot.basePriceInr,
-                      item.slot.convenienceFeeInr,
-                      ticketCount
-                    );
+                    const itemIsDemo = resolveIsDemo(item);
+                    const group = resolveSlotPricing(item.slot, ticketCount, itemIsDemo);
                     return (
                       <span
                         key={item.key}
@@ -55,8 +53,12 @@ export function CompareTray() {
                           {item.cinemaName}
                         </span>
                         <span className="tabular-nums text-[#F0D59B]">
-                          {formatInr(group.finalPayableTotalInr)}
-                          {ticketCount > 1 && (
+                          {group.finalPayableTotalInr !== null
+                            ? formatInr(group.finalPayableTotalInr)
+                            : group.baseTotalInr !== null
+                              ? `${formatInr(group.baseTotalInr)} base`
+                              : 'Not provided'}
+                          {ticketCount > 1 && group.finalPayableTotalInr !== null && (
                             <span className="ml-1 text-[10px] text-[#9AA4BC]">
                               ×{ticketCount}
                             </span>

@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Calendar, Clock, Film, ShieldCheck, Star } from 'lucide-react';
 import type { MetadataPreviewMovie } from '../../types/metadataPreview';
+import { sanitizeHttpsUrl } from '../../utils/source';
 
 interface MetadataPreviewCardProps {
   movie: MetadataPreviewMovie;
@@ -15,12 +16,7 @@ interface MetadataPreviewCardProps {
 export function MetadataPreviewCard({ movie }: MetadataPreviewCardProps) {
   const [imageFailed, setImageFailed] = useState(false);
 
-  const safePosterUrl =
-    !imageFailed &&
-    typeof movie.posterUrl === 'string' &&
-    movie.posterUrl.startsWith('https://')
-      ? movie.posterUrl
-      : null;
+  const safePosterUrl = !imageFailed ? sanitizeHttpsUrl(movie.posterUrl) : null;
 
   const runtimeLabel =
     typeof movie.durationMinutes === 'number' &&
