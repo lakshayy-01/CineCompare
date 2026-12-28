@@ -1522,6 +1522,402 @@ async function main() {
       'Approve/reject/history/401/422/validation/isDemo-guard, zero storage/secrets & flag-gated route'
     );
 
+    // --- STAGE D2: Admin Auth Frontend (Login, RBAC, Logout, Expiry & Storage Safety) ---
+    const {
+      loginAdmin,
+      fetchAdminSession,
+      logoutAdmin,
+      revokeAdminSessions,
+      AdminAuthApiError,
+    } = await vite.ssrLoadModule('/src/services/adminAuthClient.ts');
+    const { fetchAuditLogs } = await vite.ssrLoadModule('/src/services/metadataReviewClient.ts');
+    const { createAdminAuthService } = await import('../server/auth/sessionService.mjs');
+    const { createAuditLogService } = await import('../server/auth/auditLog.mjs');
+    const { Readable } = await import('node:stream');
+
+    let d2ClockMs = Date.parse('2026-12-28T10:00:00.000Z');
+    let d2Seq = 1;
+    const d2Users = new Map();
+    const d2UsersByEmail = new Map();
+    const d2Sessions = new Map();
+    const d2Audit = [];
+    const d2Pool = {
+      async query(sql, params = []) {
+        const text = String(sql);
+        if (/INSERT INTO admin_users/i.test(text)) {
+          const id = `00000000-0000-4000-9000-${String(d2Seq++).padStart(12, '0')}`;
+          const row = {
+            id,
+            email: params[0],
+            display_name: params[1],
+            password_hash: params[2],
+            role: params[3],
+            is_active: true,
+            failed_login_attempts: 0,
+            locked_until: null,
+            last_login_at: null,
+            created_at: new Date(d2ClockMs).toISOString(),
+          };
+          d2Users.set(id, row);
+          d2UsersByEmail.set(row.email, row);
+          return { rows: [row] };
+        }
+        if (/SELECT id, email, display_name, password_hash/i.test(text)) {
+          const u = d2UsersByEmail.get(params[0]);
+          return { rows: u ? [{ ...u }] : [] };
+        }
+        if (/UPDATE admin_users[\s\S]*failed_login_attempts = \$2/i.test(text)) {
+          const u = d2Users.get(params[0]);
+          if (u) {
+            u.failed_login_attempts = params[1];
+            u.locked_until = params[2];
+          }
+          return { rows: [] };
+        }
+        if (/UPDATE admin_users[\s\S]*last_login_at = \$2/i.test(text)) {
+          const u = d2Users.get(params[0]);
+          if (u) {
+            u.failed_login_attempts = 0;
+            u.locked_until = null;
+            u.last_login_at = params[1];
+          }
+          return { rows: [] };
+        }
+        if (/INSERT INTO admin_sessions/i.test(text)) {
+          const id = `d2-sess-${d2Seq++}`;
+          const row = {
+            id,
+            user_id: params[0],
+            token_hash: params[1],
+            expires_at: params[2],
+            revoked_at: null,
+            last_seen_at: params[3],
+          };
+          d2Sessions.set(row.token_hash, row);
+          return { rows: [{ id: row.id, expires_at: row.expires_at }] };
+        }
+        if (/FROM admin_sessions AS s[\s\S]*JOIN admin_users AS u/i.test(text)) {
+          const s = d2Sessions.get(params[0]);
+          const u = s ? d2Users.get(s.user_id) : null;
+          if (!s || !u) return { rows: [] };
+          return {
+            rows: [
+              {
+                session_id: s.id,
+                user_id: s.user_id,
+                expires_at: s.expires_at,
+                revoked_at: s.revoked_at,
+                last_seen_at: s.last_seen_at,
+                id: u.id,
+                email: u.email,
+                display_name: u.display_name,
+                role: u.role,
+                is_active: u.is_active,
+              },
+            ],
+          };
+        }
+        if (/UPDATE admin_sessions[\s\S]*revoked_at = \$2[\s\S]*WHERE id = \$1/i.test(text)) {
+          for (const s of d2Sessions.values()) if (s.id === params[0]) s.revoked_at = params[1];
+          return { rows: [] };
+        }
+        if (/UPDATE admin_sessions SET last_seen_at/i.test(text)) {
+          for (const s of d2Sessions.values()) if (s.id === params[0]) s.last_seen_at = params[1];
+          return { rows: [] };
+        }
+        if (/UPDATE admin_sessions[\s\S]*WHERE token_hash = \$1/i.test(text)) {
+          const s = d2Sessions.get(params[0]);
+          if (s && s.revoked_at === null) {
+            s.revoked_at = params[1];
+            return { rows: [{ id: s.id, user_id: s.user_id }] };
+          }
+          return { rows: [] };
+        }
+        if (/UPDATE admin_sessions[\s\S]*WHERE user_id = \$1/i.test(text)) {
+          const out = [];
+          for (const s of d2Sessions.values()) {
+            if (s.user_id === params[0] && s.revoked_at === null) {
+              s.revoked_at = params[1];
+              out.push({ id: s.id });
+            }
+          }
+          return { rows: out };
+        }
+        if (/INSERT INTO admin_audit_logs/i.test(text)) {
+          const entry = {
+            id: `d2-audit-${d2Seq++}`,
+            actor_user_id: params[0],
+            actor_email: params[1],
+            actor_role: params[2],
+            action: params[3],
+            target_type: params[4],
+            target_id: params[5],
+            previous_state: params[6] ? JSON.parse(params[6]) : null,
+            new_state: params[7] ? JSON.parse(params[7]) : null,
+            metadata: JSON.parse(params[9] || '{}'),
+            created_at: new Date(d2ClockMs).toISOString(),
+          };
+          d2Audit.unshift(entry);
+          return { rows: [entry] };
+        }
+        if (/FROM admin_audit_logs/i.test(text)) {
+          return { rows: d2Audit.slice(0, params[params.length - 1]) };
+        }
+        return { rows: [] };
+      },
+      async connect() {
+        return { query: this.query.bind(this), release() {} };
+      },
+    };
+    const d2AuditSvc = createAuditLogService({ pool: d2Pool });
+    const d2AuthSvc = createAdminAuthService({
+      pool: d2Pool,
+      auditLog: d2AuditSvc,
+      nowFn: () => d2ClockMs,
+      sessionTtlMs: 60 * 60 * 1000,
+      idleTimeoutMs: 10 * 60 * 1000,
+      maxFailedLogins: 5,
+    });
+    const d2Viewer = await d2AuthSvc.createAdminUser({
+      email: 'viewer-d2@example.com',
+      displayName: 'Viewer D2',
+      password: 'Viewer-D2-Strong-Pass!',
+      role: 'viewer',
+    });
+    const d2Reviewer = await d2AuthSvc.createAdminUser({
+      email: 'reviewer-d2@example.com',
+      displayName: 'Reviewer D2',
+      password: 'Reviewer-D2-Strong-Pass!',
+      role: 'reviewer',
+    });
+    const d2Admin = await d2AuthSvc.createAdminUser({
+      email: 'admin-d2@example.com',
+      displayName: 'Admin D2',
+      password: 'Admin-D2-Strong-Pass!',
+      role: 'admin',
+    });
+
+    const d2Proxy = createProxyServer({
+      autoConnectDb: false,
+      authService: d2AuthSvc,
+      auditLogService: d2AuditSvc,
+      authRateLimitMax: 20,
+      reviewRateLimitMax: 50,
+    });
+
+    const origFetchD2 = globalThis.fetch;
+    globalThis.fetch = async (urlStr, init = {}) => {
+      const parsed = new URL(String(urlStr), 'http://127.0.0.1');
+      return new Promise((resolve) => {
+        const req = init.body
+          ? Readable.from([Buffer.from(String(init.body), 'utf8')])
+          : Readable.from([]);
+        req.method = init.method || 'GET';
+        req.url = parsed.pathname + parsed.search;
+        req.headers = Object.fromEntries(
+          Object.entries(init.headers || {}).map(([k, v]) => [k.toLowerCase(), String(v)])
+        );
+        req.socket = { remoteAddress: '127.0.0.1' };
+        let code = 200;
+        let hdrs = {};
+        let body = '';
+        const res = {
+          writeHead(c, h = {}) {
+            code = c;
+            hdrs = h;
+          },
+          end(chunk) {
+            if (chunk) body += chunk;
+            resolve(new Response(body, { status: code, headers: hdrs }));
+          },
+        };
+        d2Proxy.emit('request', req, res);
+      });
+    };
+
+    try {
+      // 1. Login validation & invalid credentials (401 redacted)
+      let badEmailRejected = false;
+      try {
+        await loginAdmin({
+          baseUrl: 'http://127.0.0.1:8787/api',
+          credentials: { email: 'not-an-email', password: 'SomePassword123!' },
+        });
+      } catch (e) {
+        badEmailRejected = e instanceof AdminAuthApiError && e.status === 400;
+      }
+      assert(badEmailRejected, 'Stage D2: invalid email must fail client validation', errors);
+
+      let wrongPass401 = false;
+      try {
+        await loginAdmin({
+          baseUrl: 'http://127.0.0.1:8787/api',
+          credentials: { email: d2Viewer.email, password: 'Wrong-Password-D2!' },
+        });
+      } catch (e) {
+        wrongPass401 =
+          e instanceof AdminAuthApiError &&
+          e.isUnauthorized &&
+          !e.message.includes('Wrong-Password-D2!');
+      }
+      assert(wrongPass401, 'Stage D2: wrong password must throw redacted 401', errors);
+
+      // 2. Successful logins for viewer, reviewer, admin & /me check
+      const vLogin = await loginAdmin({
+        baseUrl: 'http://127.0.0.1:8787/api',
+        credentials: { email: d2Viewer.email, password: 'Viewer-D2-Strong-Pass!' },
+      });
+      const rLogin = await loginAdmin({
+        baseUrl: 'http://127.0.0.1:8787/api',
+        credentials: { email: d2Reviewer.email, password: 'Reviewer-D2-Strong-Pass!' },
+      });
+      const aLogin = await loginAdmin({
+        baseUrl: 'http://127.0.0.1:8787/api',
+        credentials: { email: d2Admin.email, password: 'Admin-D2-Strong-Pass!' },
+      });
+      assert(
+        vLogin.user.role === 'viewer' &&
+          rLogin.user.role === 'reviewer' &&
+          aLogin.user.role === 'admin' &&
+          typeof aLogin.token === 'string' &&
+          aLogin.token.length >= 32,
+        'Stage D2: login failed to return expected role/token payloads',
+        errors
+      );
+
+      const meInfo = await fetchAdminSession({
+        baseUrl: 'http://127.0.0.1:8787/api',
+        token: rLogin.token,
+      });
+      assert(
+        meInfo.user.email === d2Reviewer.email && meInfo.user.role === 'reviewer',
+        'Stage D2: /me failed to return reviewer identity',
+        errors
+      );
+
+      // 3. RBAC enforcement via frontend clients: viewer & reviewer blocked on audit-logs (403)
+      let viewerAudit403 = false;
+      try {
+        await fetchAuditLogs({ baseUrl: 'http://127.0.0.1:8787/api', token: vLogin.token });
+      } catch (e) {
+        viewerAudit403 = e instanceof MetadataReviewApiError && e.status === 403;
+      }
+      let reviewerRevoke403 = false;
+      try {
+        await revokeAdminSessions({
+          baseUrl: 'http://127.0.0.1:8787/api',
+          token: rLogin.token,
+          userId: d2Viewer.id,
+        });
+      } catch (e) {
+        reviewerRevoke403 = e instanceof AdminAuthApiError && e.status === 403;
+      }
+      assert(viewerAudit403 && reviewerRevoke403, 'Stage D2: RBAC 403 checks failed', errors);
+
+      const adminAudit = await fetchAuditLogs({
+        baseUrl: 'http://127.0.0.1:8787/api',
+        token: aLogin.token,
+        limit: 20,
+      });
+      assert(adminAudit.items.length >= 3, 'Stage D2: admin failed to load audit logs', errors);
+
+      // 4. Logout revokes session immediately
+      const logoutRes = await logoutAdmin({
+        baseUrl: 'http://127.0.0.1:8787/api',
+        token: vLogin.token,
+      });
+      assert(logoutRes.loggedOut === true, 'Stage D2: logout must confirm revocation', errors);
+      let viewerAfterLogout401 = false;
+      try {
+        await fetchAdminSession({ baseUrl: 'http://127.0.0.1:8787/api', token: vLogin.token });
+      } catch (e) {
+        viewerAfterLogout401 = e instanceof AdminAuthApiError && e.isUnauthorized;
+      }
+      assert(viewerAfterLogout401, 'Stage D2: token must fail with 401 after logout', errors);
+
+      // 5. Admin revokes reviewer's sessions
+      const revokedRes = await revokeAdminSessions({
+        baseUrl: 'http://127.0.0.1:8787/api',
+        token: aLogin.token,
+        userId: d2Reviewer.id,
+      });
+      assert(revokedRes.revokedCount === 1, 'Stage D2: admin revoke count mismatch', errors);
+
+      // 6. Session idle expiry returns SESSION_EXPIRED (401)
+      d2ClockMs += 11 * 60 * 1000;
+      let idleExpiredFlag = false;
+      try {
+        await fetchAdminSession({ baseUrl: 'http://127.0.0.1:8787/api', token: aLogin.token });
+      } catch (e) {
+        idleExpiredFlag = e instanceof AdminAuthApiError && e.isSessionExpired && e.status === 401;
+      }
+      assert(idleExpiredFlag, 'Stage D2: idle expiry must throw isSessionExpired=true 401', errors);
+
+      // 7. Unconfigured auth backend (501) surfaced cleanly
+      const unconfProxy = createProxyServer({ autoConnectDb: false });
+      globalThis.fetch = async (urlStr, init = {}) => {
+        const parsed = new URL(String(urlStr), 'http://127.0.0.1');
+        return new Promise((resolve) => {
+          const req = init.body ? Readable.from([Buffer.from(String(init.body), 'utf8')]) : Readable.from([]);
+          req.method = init.method || 'GET';
+          req.url = parsed.pathname + parsed.search;
+          req.headers = Object.fromEntries(
+            Object.entries(init.headers || {}).map(([k, v]) => [k.toLowerCase(), String(v)])
+          );
+          req.socket = { remoteAddress: '127.0.0.1' };
+          let code = 200;
+          let hdrs = {};
+          let body = '';
+          unconfProxy.emit('request', req, {
+            writeHead(c, h = {}) { code = c; hdrs = h; },
+            end(chunk) { if (chunk) body += chunk; resolve(new Response(body, { status: code, headers: hdrs })); },
+          });
+        });
+      };
+      let gotAuth501 = false;
+      try {
+        await loginAdmin({
+          baseUrl: 'http://127.0.0.1:8787/api',
+          credentials: { email: 'a@example.com', password: 'Valid-Password-123!' },
+        });
+      } catch (e) {
+        gotAuth501 = e instanceof AdminAuthApiError && e.isUnconfigured && e.status === 501;
+      }
+      assert(gotAuth501, 'Stage D2: unconfigured auth API must return 501', errors);
+    } finally {
+      globalThis.fetch = origFetchD2;
+    }
+
+    // 8. Static token-storage safety & role UI checks
+    const authClientSrc = fs.readFileSync(
+      path.join(projectRoot, 'src/services/adminAuthClient.ts'),
+      'utf8'
+    );
+    const d2PageSrc = fs.readFileSync(
+      path.join(projectRoot, 'src/pages/MetadataReviewPage.tsx'),
+      'utf8'
+    );
+    assert(
+      !/localStorage\.|sessionStorage\.|document\.cookie|window\.location\.search/.test(
+        authClientSrc + d2PageSrc
+      ) &&
+        !/CINECOMPARE_REVIEW_ADMIN_TOKEN|CINECOMPARE_AUTH_IP_HASH_SALT/.test(
+          authClientSrc + d2PageSrc
+        ) &&
+        d2PageSrc.includes('type="email"') &&
+        d2PageSrc.includes('type="password"') &&
+        !d2PageSrc.includes('Reviewer Bearer Token') &&
+        d2PageSrc.includes('canDecide') &&
+        d2PageSrc.includes('isAdmin') &&
+        d2PageSrc.includes('handleLogout'),
+      'Stage D2: failed email/password login, role-control, or zero-storage static audit',
+      errors
+    );
+    pass(
+      'Stage D2 Admin Auth Frontend',
+      'Login/401/501/RBAC-403/logout/revoke/idle-expiry, email+password UI & zero storage/secrets'
+    );
+
     console.log('--- CINECOMPARE AUTOMATED TEST REPORT ---');
     for (const r of results) {
       console.log(`PASS  ${r.label}${r.detail ? ` — ${r.detail}` : ''}`);

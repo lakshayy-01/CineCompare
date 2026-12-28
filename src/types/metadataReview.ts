@@ -107,7 +107,71 @@ export interface ReviewDecisionResponse {
   isDemo: false;
 }
 
-export interface ReviewErrorBody {
+export type ReviewErrorBody = {
   error?: string;
   message?: string;
+};
+
+export type AdminRole = 'viewer' | 'reviewer' | 'admin';
+
+export interface AdminUser {
+  id: string;
+  email: string;
+  displayName: string;
+  role: AdminRole;
+}
+
+export interface AdminSessionState {
+  token: string;
+  user: AdminUser;
+  expiresAt: string;
+  idleTimeoutSeconds?: number;
+}
+
+export interface AdminLoginRequest {
+  email: string;
+  password: string;
+}
+
+export interface AdminLoginResponse {
+  token: string;
+  expiresAt: string;
+  idleTimeoutSeconds: number;
+  user: AdminUser;
+}
+
+export interface AdminSessionInfoResponse {
+  user: AdminUser;
+  session: {
+    id: string;
+    expiresAt: string;
+  };
+}
+
+export interface AdminLogoutResponse {
+  loggedOut: boolean;
+}
+
+export interface RevokeSessionsResponse {
+  revokedCount: number;
+  targetUserId: string;
+}
+
+export interface AuditLogEntry {
+  id: string;
+  actor_user_id: string | null;
+  actor_email: string;
+  actor_role: string;
+  action: string;
+  target_type: string | null;
+  target_id: string | null;
+  previous_state: Record<string, unknown> | null;
+  new_state: Record<string, unknown> | null;
+  metadata: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface AuditLogsResponse {
+  items: AuditLogEntry[];
+  isDemo: false;
 }
