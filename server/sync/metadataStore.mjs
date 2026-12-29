@@ -1,15 +1,42 @@
 import {
+  sanitizeBookingUrl,
   sanitizeErrorMessage,
   validateMetadataConnector,
   VERIFIED_IN_CBFC_LABELS,
 } from './contracts.mjs';
 import { isValidIsoDateKey } from './normalizer.mjs';
 
+const SAFE_IMAGE_PATH_RE = /^\/[A-Za-z0-9_-]+\.(?:jpg|jpeg|png|webp)$/i;
+const DEFAULT_ATTRIBUTION_TEXT =
+  'This product uses the TMDB API but is not endorsed or certified by TMDB.';
+const DEFAULT_ATTRIBUTION_URL = 'https://www.themoviedb.org/';
+
+/**
+ * Extracts a safe relative TMDB image path (e.g. "/abc.jpg") from either a
+ * direct path field or an HTTPS image URL without trusting arbitrary paths.
+ */
+function extractSafeImagePath(directPath, imageUrl) {
+  if (typeof directPath === 'string' && SAFE_IMAGE_PATH_RE.test(directPath.trim())) {
+    return directPath.trim();
+  }
+  if (typeof imageUrl === 'string' && imageUrl.trim()) {
+    try {
+      const parsed = new URL(imageUrl.trim());
+      if (parsed.protocol === 'https:') {
+        const match = parsed.pathname.match(/\/([A-Za-z0-9_-]+\.(?:jpg|jpeg|png|webp))$/i);
+        if (match) return `/${match[1]}`;
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
 /**
  * Validates a normalized provider movie record before any PostgreSQL write.
- * Allows NULL durationMinutes and NULL certification for provider rows
- * (Migration 004) while strictly rejecting invalid non-null values or
- * non-provider records. Never fabricates missing metadata.
+ * Allows NULL durationMinutes and NULL certification while strictly rejecting
+ * invalid non-null values or non-provider records. Never fabricates metadata.
  */
 export function validateProviderMovieRecord(movie) {
   if (!movie || typeof movie !== 'object') {
@@ -50,12 +77,44 @@ export function validateProviderMovieRecord(movie) {
 }
 
 /**
- * PostgreSQL store strictly scoped to data_source='provider' metadata records.
- * - NEVER modifies or overwrites data_source='demo' records.
+ * Builds the non-null raw_format metadata object preserving optional detail-enriched
+ * fields without writing unreviewed records into canonical `movies`.
+ * Only populated keys are included so merging with existing JSONB never wipes prior data.
+ */
+function buildRawFormatPatch(movie, providerName) {
+  const patch = {
+    source: providerName,
+    externalId: movie.externalId,
+    movieKey: movie.movieKey,
+    slug: movie.slug,
+    releaseStatus: movie.releaseStatus,
+  };
+  if (movie.primaryLanguage) patch.primaryLanguage = movie.primaryLanguage;
+  if (Array.isArray(movie.languages) && movie.languages.length > 0) patch.languages = movie.languages;
+  if (movie.rating !== null && movie.rating !== undefined) patch.rating = movie.rating;
+  if (movie.certification !== null && movie.certification !== undefined) patch.certification = movie.certification;
+  if (movie.durationMinutes !== null && movie.durationMinutes !== undefined) {
+    patch.durationMinutes = movie.durationMinutes;
+  }
+  if (typeof movie.tagline === 'string' && movie.tagline.trim()) patch.tagline = movie.tagline.trim();
+  if (typeof movie.director === 'string' && movie.director.trim()) patch.director = movie.director.trim();
+  if (Array.isArray(movie.cast) && movie.cast.length > 0) patch.cast = movie.cast;
+  if (movie.posterUrl) patch.posterUrl = movie.posterUrl;
+  if (movie.backdropUrl) patch.backdropUrl = movie.backdropUrl;
+  return patch;
+}
+
+/**
+ * PostgreSQL store strictly targeting isolated `provider_movie_metadata` (Migration 004).
+ *
+ * Architecture guarantee (origin/main compatibility):
+ * - NEVER inserts or updates canonical `movies` or `provider_external_ids`.
+ * - NEVER bypasses manual review in `provider_movie_match_reviews`.
+ * - NEVER modifies or overwrites `data_source = 'demo'` records.
  * - NEVER deletes existing valid metadata when a refresh fails or returns fewer items.
  * - NEVER fabricates missing runtime/certification/tagline/director/cast values.
- * - Uses COALESCE / non-empty checks on upsert so list-only refreshes never wipe
- *   previously populated detail-enriched fields.
+ * - Uses COALESCE / non-empty checks / JSONB merge on upsert so list-only refreshes
+ *   never wipe previously populated detail-enriched fields.
  */
 export function createPostgresMetadataStore(pool) {
   return {
@@ -94,7 +153,19 @@ export function createPostgresMetadataStore(pool) {
       return res.rows[0].id;
     },
 
-    async upsertMovies({ providerName, movies, fetchedAt }) {
+    async upsertMovies({
+      providerName,
+      movies,
+      fetchedAt,
+      attributionText = DEFAULT_ATTRIBUTION_TEXT,
+      attributionUrl = DEFAULT_ATTRIBUTION_URL,
+    }) {
+      const safeAttributionUrl = sanitizeBookingUrl(attributionUrl) ?? DEFAULT_ATTRIBUTION_URL;
+      const safeAttributionText =
+        typeof attributionText === 'string' && attributionText.trim()
+          ? attributionText.trim()
+          : DEFAULT_ATTRIBUTION_TEXT;
+
       const client = await pool.connect();
       let upserted = 0;
       const skippedIncomplete = [];
@@ -126,81 +197,63 @@ export function createPostgresMetadataStore(pool) {
           }
           seenExternalIds.add(movie.externalId);
 
-          const durationMinutes =
-            movie.durationMinutes === undefined ? null : movie.durationMinutes;
-          const certification =
-            movie.certification === undefined ? null : movie.certification;
+          const overview =
+            typeof movie.overview === 'string' && movie.overview.trim()
+              ? movie.overview.trim()
+              : null;
+          const originalLanguage =
+            typeof movie.originalLanguage === 'string' &&
+            /^[a-z]{2,3}$/i.test(movie.originalLanguage.trim())
+              ? movie.originalLanguage.trim().toLowerCase()
+              : null;
           const genres = Array.isArray(movie.genres) ? movie.genres : [];
-          const languages = Array.isArray(movie.languages) ? movie.languages : [];
-          const castNames = Array.isArray(movie.cast) ? movie.cast : [];
-
-          const res = await client.query(
-            `INSERT INTO movies (
-               movie_key, slug, title, tagline, synopsis, genres, languages, primary_language,
-               rating, certification, duration_minutes, release_date, release_status,
-               poster_url, backdrop_url, director, cast_names, seed_base_price_paise,
-               data_source, is_demo, provider_name, last_synced_at
-             )
-             VALUES (
-               $1, $2, $3, $4, $5, $6, $7, $8,
-               $9, $10, $11, $12::date, $13,
-               $14, $15, $16, $17, NULL,
-               'provider', FALSE, $18, $19::timestamptz
-             )
-             ON CONFLICT (movie_key, data_source) DO UPDATE SET
-               slug = EXCLUDED.slug,
-               title = EXCLUDED.title,
-               tagline = COALESCE(NULLIF(EXCLUDED.tagline, ''), movies.tagline),
-               synopsis = COALESCE(NULLIF(EXCLUDED.synopsis, ''), movies.synopsis),
-               genres = CASE WHEN cardinality(EXCLUDED.genres) > 0 THEN EXCLUDED.genres ELSE movies.genres END,
-               languages = CASE WHEN cardinality(EXCLUDED.languages) > 0 THEN EXCLUDED.languages ELSE movies.languages END,
-               primary_language = COALESCE(NULLIF(EXCLUDED.primary_language, 'Unknown'), movies.primary_language),
-               rating = COALESCE(EXCLUDED.rating, movies.rating),
-               certification = COALESCE(EXCLUDED.certification, movies.certification),
-               duration_minutes = COALESCE(EXCLUDED.duration_minutes, movies.duration_minutes),
-               release_date = EXCLUDED.release_date,
-               release_status = EXCLUDED.release_status,
-               poster_url = COALESCE(EXCLUDED.poster_url, movies.poster_url),
-               backdrop_url = COALESCE(EXCLUDED.backdrop_url, movies.backdrop_url),
-               director = COALESCE(NULLIF(EXCLUDED.director, ''), movies.director),
-               cast_names = CASE WHEN cardinality(EXCLUDED.cast_names) > 0 THEN EXCLUDED.cast_names ELSE movies.cast_names END,
-               last_synced_at = EXCLUDED.last_synced_at
-             RETURNING id`,
-            [
-              movie.movieKey,
-              movie.slug,
-              movie.title,
-              movie.tagline ?? '',
-              movie.overview ?? '',
-              genres,
-              languages,
-              movie.primaryLanguage ?? 'Unknown',
-              movie.rating ?? null,
-              certification,
-              durationMinutes,
-              movie.releaseDate,
-              movie.releaseStatus,
-              movie.posterUrl ?? null,
-              movie.backdropUrl ?? null,
-              movie.director ?? '',
-              castNames,
-              providerName,
-              fetchedAt,
-            ]
-          );
+          const posterPath = extractSafeImagePath(movie.posterPath, movie.posterUrl);
+          const backdropPath = extractSafeImagePath(movie.backdropPath, movie.backdropUrl);
+          const rawFormatPatch = buildRawFormatPatch(movie, providerName);
 
           await client.query(
-            `INSERT INTO provider_external_ids (
-               provider_name, data_source, entity_type, internal_id, external_id,
-               external_slug, match_method, is_active, last_seen_at
+            `INSERT INTO provider_movie_metadata (
+               provider_name, external_id, title, overview, release_date,
+               original_language, genres, poster_path, backdrop_path,
+               attribution_text, attribution_url, fetched_at, raw_format
              )
-             VALUES ($1, 'provider', 'movie', $2, $3, $4, 'exact', TRUE, NOW())
-             ON CONFLICT (provider_name, data_source, entity_type, external_id) DO UPDATE SET
-               internal_id = EXCLUDED.internal_id,
-               external_slug = EXCLUDED.external_slug,
-               is_active = TRUE,
-               last_seen_at = NOW()`,
-            [providerName, res.rows[0].id, movie.externalId, movie.slug]
+             VALUES (
+               $1, $2, $3, $4, $5::date,
+               $6, $7::jsonb, $8, $9,
+               $10, $11, $12::timestamptz, $13::jsonb
+             )
+             ON CONFLICT (provider_name, external_id) DO UPDATE SET
+               title = EXCLUDED.title,
+               overview = COALESCE(NULLIF(EXCLUDED.overview, ''), provider_movie_metadata.overview),
+               release_date = COALESCE(EXCLUDED.release_date, provider_movie_metadata.release_date),
+               original_language = COALESCE(EXCLUDED.original_language, provider_movie_metadata.original_language),
+               genres = CASE
+                 WHEN jsonb_array_length(EXCLUDED.genres) > 0 THEN EXCLUDED.genres
+                 ELSE provider_movie_metadata.genres
+               END,
+               poster_path = COALESCE(EXCLUDED.poster_path, provider_movie_metadata.poster_path),
+               backdrop_path = COALESCE(EXCLUDED.backdrop_path, provider_movie_metadata.backdrop_path),
+               attribution_text = EXCLUDED.attribution_text,
+               attribution_url = EXCLUDED.attribution_url,
+               fetched_at = EXCLUDED.fetched_at,
+               raw_format = provider_movie_metadata.raw_format || EXCLUDED.raw_format,
+               updated_at = NOW()
+             RETURNING id`,
+            [
+              providerName,
+              movie.externalId,
+              movie.title,
+              overview,
+              movie.releaseDate,
+              originalLanguage,
+              JSON.stringify(genres),
+              posterPath,
+              backdropPath,
+              safeAttributionText,
+              safeAttributionUrl,
+              fetchedAt,
+              JSON.stringify(rawFormatPatch),
+            ]
           );
 
           upserted++;
@@ -258,7 +311,8 @@ export function createPostgresMetadataStore(pool) {
 }
 
 /**
- * Runs a validated metadata-only provider sync safely against a provider-scoped store.
+ * Runs a validated metadata-only provider sync safely against an isolated
+ * provider metadata store (never mutates canonical `movies` or showtimes).
  */
 export async function syncMetadataProvider({ connector, store, options = {} }) {
   validateMetadataConnector(connector);
@@ -271,6 +325,8 @@ export async function syncMetadataProvider({ connector, store, options = {} }) {
       providerName: connector.providerName,
       movies: catalog.movies,
       fetchedAt: catalog.fetchedAt,
+      attributionText: catalog.attributionText ?? connector.attributionText,
+      attributionUrl: catalog.attributionUrl ?? connector.attributionUrl,
     });
     const errorCount = catalog.invalidRecords?.length ?? 0;
     const skippedCount = persisted.skippedIncomplete?.length ?? 0;
@@ -304,6 +360,8 @@ export async function syncMetadataProvider({ connector, store, options = {} }) {
       providerName: connector.providerName,
       dataSource: 'provider',
       isDemo: false,
+      targetTable: 'provider_movie_metadata',
+      requiresManualReview: true,
       fetchedAt: catalog.fetchedAt,
       attributionText: catalog.attributionText,
       attributionUrl: catalog.attributionUrl,

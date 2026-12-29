@@ -51,6 +51,7 @@ async function loadCanonicalDemoDataset(daysAhead = 6) {
     root: projectRoot,
     server: { middlewareMode: true },
     appType: 'custom',
+    optimizeDeps: { noDiscovery: true },
     logLevel: 'error',
   });
 
