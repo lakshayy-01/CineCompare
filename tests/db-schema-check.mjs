@@ -37,8 +37,8 @@ async function runStaticChecks(results, errors) {
   const migrationPrefixes = migrations.map((m) => m.version.split('_')[0]);
   const uniquePrefixes = new Set(migrationPrefixes);
   assert(
-    migrations.length >= 8,
-    `Expected >=8 SQL migrations (001..008), found ${migrations.length}`,
+    migrations.length >= 9,
+    `Expected >=9 SQL migrations (001..009), found ${migrations.length}`,
     errors
   );
   assert(
@@ -72,6 +72,10 @@ async function runStaticChecks(results, errors) {
   );
   const mig008Sql = fs.readFileSync(
     path.join(projectRoot, 'server/db/migrations/008_provider_inventory_readiness.sql'),
+    'utf8'
+  );
+  const mig009Sql = fs.readFileSync(
+    path.join(projectRoot, 'server/db/migrations/009_cinema_partner_dashboard.sql'),
     'utf8'
   );
   const repoSource = fs.readFileSync(
@@ -212,6 +216,21 @@ async function runStaticChecks(results, errors) {
     errors
   );
   results.push({ label: 'DB Migration 008 Static', detail: 'Widened showtimes.format (incl. 3D/3D IMAX/ScreenX/Onyx/ICE) & availability (incl. sold_out/unknown)' });
+
+  // Verify Migration 009 cinema_partner role, source_type separation & staging tables
+  assert(
+    mig009Sql.includes("'cinema_partner'") &&
+      mig009Sql.includes('CREATE TABLE IF NOT EXISTS cinema_partner_assignments') &&
+      mig009Sql.includes('CREATE TABLE IF NOT EXISTS partner_submissions') &&
+      mig009Sql.includes('partner_submissions_no_self_approval_chk') &&
+      mig009Sql.includes('partner_submissions_reject_note_chk') &&
+      mig009Sql.includes("source_type IN ('partner', 'external_provider')") &&
+      mig009Sql.includes("data_source = 'provider'") &&
+      !forbidden.test(mig009Sql),
+    'Migration 009 missing cinema_partner role, source_type separation, assignment/submission tables, or safety CHECKs',
+    errors
+  );
+  results.push({ label: 'DB Migration 009 Static', detail: 'cinema_partner role, source_type separation, assignments, submissions, no-self-approval & reject-note CHECKs' });
 
   // Verify repository.mjs preserves NULL rating, startingTotalInr, avgConvenienceFeeInr, screenCount
   const mockNullPool = {
@@ -696,6 +715,64 @@ async function runLivePostgresTests(results, errors) {
       'Migration 008 must only apply once and be skipped on subsequent runMigrations()',
       errors
     );
+    assert(
+      !rerun.applied?.includes('009_cinema_partner_dashboard.sql'),
+      'Migration 009 must only apply once and be skipped on subsequent runMigrations()',
+      errors
+    );
+
+    // Confirm Migration 009 rejects self-approval, empty reject reason & demo cinema assignment
+    const partnerU = await pool.query(
+      `INSERT INTO admin_users (email, display_name, password_hash, role)
+       VALUES ('ci-partner@example.com', 'CI Partner', 'scrypt$salt$0000000000000000000000000000000000000000000000', 'cinema_partner')
+       RETURNING id`
+    );
+    let rejectedDemoAssign = false;
+    try {
+      await pool.query(
+        `INSERT INTO cinema_partner_assignments (user_id, cinema_id, city_id, data_source)
+         VALUES ($1, $2, $3, 'demo')`,
+        [partnerU.rows[0].id, demoCinema.rows[0].id, demoCinema.rows[0].city_id]
+      );
+    } catch {
+      rejectedDemoAssign = true;
+    }
+    assert(rejectedDemoAssign, 'Migration 009 must reject assigning demo cinemas to partners', errors);
+
+    let rejectedSelfApprove = false;
+    try {
+      await pool.query(
+        `INSERT INTO partner_submissions (
+           cinema_id, city_id, data_source, submitted_by_user_id, submission_type,
+           proposed_payload, status, reviewed_by_user_id, reviewed_at, published_at
+         ) VALUES (
+           $1, $2, 'provider', $3, 'cinema_profile',
+           '{"name":"X"}'::jsonb, 'approved', $3, NOW(), NOW()
+         )`,
+        [pCinemaId, pCityId, partnerU.rows[0].id]
+      );
+    } catch {
+      rejectedSelfApprove = true;
+    }
+    assert(rejectedSelfApprove, 'Migration 009 must block self-approval via CHECK constraint', errors);
+
+    let rejectedEmptyReject = false;
+    try {
+      await pool.query(
+        `INSERT INTO partner_submissions (
+           cinema_id, city_id, data_source, submitted_by_user_id, submission_type,
+           proposed_payload, status, review_note, reviewed_at
+         ) VALUES (
+           $1, $2, 'provider', $3, 'cinema_profile',
+           '{"name":"X"}'::jsonb, 'rejected', '   ', NOW()
+         )`,
+        [pCinemaId, pCityId, partnerU.rows[0].id]
+      );
+    } catch {
+      rejectedEmptyReject = true;
+    }
+    assert(rejectedEmptyReject, 'Migration 009 must reject empty rejection notes via CHECK constraint', errors);
+    await pool.query(`DELETE FROM admin_users WHERE id = $1`, [partnerU.rows[0].id]);
 
     // Confirm Migration 008 accepts '3D', '3D IMAX', 'sold_out', 'unknown'
     await pool.query(

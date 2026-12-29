@@ -10,6 +10,14 @@ export const ALLOWED_AUDIT_ACTIONS = new Set([
   'review.rejected',
   'user.created',
   'user.updated',
+  'partner.created',
+  'partner.updated',
+  'partner.cinema_assigned',
+  'partner.cinema_unassigned',
+  'partner_submission.created',
+  'partner_submission.updated',
+  'partner_submission.approved',
+  'partner_submission.rejected',
 ]);
 
 /**
@@ -62,7 +70,8 @@ export function createAuditLogService({ pool } = {}) {
         ? actor.email.trim().toLowerCase().slice(0, 254)
         : 'unknown';
     const actorRole =
-      actor?.role && ['viewer', 'reviewer', 'admin', 'anonymous', 'system'].includes(actor.role)
+      actor?.role &&
+      ['viewer', 'reviewer', 'admin', 'cinema_partner', 'anonymous', 'system'].includes(actor.role)
         ? actor.role
         : 'anonymous';
 

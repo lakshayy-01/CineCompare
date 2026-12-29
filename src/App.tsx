@@ -44,9 +44,16 @@ const MetadataPreviewPage = lazy(() =>
 const MetadataReviewPage = lazy(() =>
   import('./pages/MetadataReviewPage').then((m) => ({ default: m.MetadataReviewPage }))
 );
+const PartnerDashboardPage = lazy(() =>
+  import('./pages/PartnerDashboardPage').then((m) => ({ default: m.PartnerDashboardPage }))
+);
+const AdminPartnerReviewPage = lazy(() =>
+  import('./pages/AdminPartnerReviewPage').then((m) => ({ default: m.AdminPartnerReviewPage }))
+);
 
 const ENABLE_METADATA_PREVIEW = import.meta.env?.VITE_ENABLE_METADATA_PREVIEW === 'true';
 const ENABLE_METADATA_REVIEW = import.meta.env?.VITE_ENABLE_METADATA_REVIEW === 'true';
+const ENABLE_PARTNER_DASHBOARD = import.meta.env?.VITE_ENABLE_PARTNER_DASHBOARD === 'true';
 
 function ScrollManager() {
   const { pathname, hash } = useRouterLocation();
@@ -83,6 +90,12 @@ function AnimatedRoutes() {
             )}
             {ENABLE_METADATA_REVIEW && (
               <Route path="/admin/metadata-review" element={<MetadataReviewPage />} />
+            )}
+            {ENABLE_PARTNER_DASHBOARD && (
+              <>
+                <Route path="/partner" element={<PartnerDashboardPage />} />
+                <Route path="/admin/partner-review" element={<AdminPartnerReviewPage />} />
+              </>
             )}
             <Route path="*" element={<HomePage />} />
           </Routes>

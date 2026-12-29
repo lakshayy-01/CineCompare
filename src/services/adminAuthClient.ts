@@ -12,7 +12,7 @@ import type {
 const DEFAULT_TIMEOUT_MS = 8000;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const VALID_ROLES = new Set<AdminRole>(['viewer', 'reviewer', 'admin']);
+const VALID_ROLES = new Set<AdminRole>(['viewer', 'reviewer', 'admin', 'cinema_partner']);
 
 export class AdminAuthApiError extends Error {
   readonly status: number;

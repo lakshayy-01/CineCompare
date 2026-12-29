@@ -112,7 +112,7 @@ export type ReviewErrorBody = {
   message?: string;
 };
 
-export type AdminRole = 'viewer' | 'reviewer' | 'admin';
+export type AdminRole = 'viewer' | 'reviewer' | 'admin' | 'cinema_partner';
 
 export interface AdminUser {
   id: string;

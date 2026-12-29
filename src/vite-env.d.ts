@@ -7,6 +7,7 @@ interface ImportMetaEnv {
   readonly VITE_MOCK_ERROR_RATE?: string;
   readonly VITE_ENABLE_METADATA_PREVIEW?: string;
   readonly VITE_ENABLE_METADATA_REVIEW?: string;
+  readonly VITE_ENABLE_PARTNER_DASHBOARD?: string;
 }
 
 interface ImportMeta {

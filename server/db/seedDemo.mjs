@@ -51,6 +51,7 @@ async function loadCanonicalDemoDataset(daysAhead = 6) {
     root: projectRoot,
     server: { middlewareMode: true },
     appType: 'custom',
+    optimizeDeps: { noDiscovery: true },
     logLevel: 'error',
   });
 
@@ -365,13 +366,13 @@ export async function seedDemoDatabase(pool, options = {}) {
            cinema_key, city_id, locality_id, name, brand, is_brand_verified,
            area, address, lat, lng, formats, amenities, rating,
            base_fee_note, avg_convenience_fee_paise, screen_count, is_active,
-           data_source, is_demo, provider_name, last_synced_at
+           data_source, source_type, is_demo, provider_name, last_synced_at
          )
          VALUES (
            $1, $2, $3, $4, $5, $6,
            $7, $8, $9, $10, $11, $12, $13,
            $14, $15, $16, TRUE,
-           $17, TRUE, $18, NOW()
+           $17, $17, TRUE, $18, NOW()
          )
          ON CONFLICT (cinema_key, data_source) DO UPDATE SET
            city_id = EXCLUDED.city_id,
@@ -390,6 +391,7 @@ export async function seedDemoDatabase(pool, options = {}) {
            avg_convenience_fee_paise = EXCLUDED.avg_convenience_fee_paise,
            screen_count = EXCLUDED.screen_count,
            is_active = TRUE,
+           source_type = EXCLUDED.source_type,
            last_synced_at = NOW()
          RETURNING id`,
         [
@@ -444,7 +446,7 @@ export async function seedDemoDatabase(pool, options = {}) {
            pricing_completeness, currency, base_price_paise, convenience_fee_paise,
            tax_paise, final_payable_paise, availability, seats_note,
            schedule_status, is_active,
-           data_source, is_demo, provider_name, sync_run_id, fetched_at, last_seen_at
+           data_source, source_type, is_demo, provider_name, sync_run_id, fetched_at, last_seen_at
          )
          VALUES (
            $1, $2, $3, $4, $5, $6, $7,
@@ -452,7 +454,7 @@ export async function seedDemoDatabase(pool, options = {}) {
            'full', 'INR', $13, $14,
            $15, $16, $17, $18,
            'scheduled', TRUE,
-           $19, TRUE, $20, $21, NOW(), NOW()
+           $19, $19, TRUE, $20, $21, NOW(), NOW()
          )
          ON CONFLICT (slot_key, provider_name, data_source) DO UPDATE SET
            starts_at = EXCLUDED.starts_at,
@@ -472,6 +474,7 @@ export async function seedDemoDatabase(pool, options = {}) {
            seats_note = EXCLUDED.seats_note,
            schedule_status = 'scheduled',
            is_active = TRUE,
+           source_type = EXCLUDED.source_type,
            sync_run_id = EXCLUDED.sync_run_id,
            fetched_at = NOW(),
            last_seen_at = NOW()`,

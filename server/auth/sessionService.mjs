@@ -7,12 +7,26 @@ import {
   verifyPassword,
 } from './passwords.mjs';
 
-export const ADMIN_ROLES = Object.freeze(['viewer', 'reviewer', 'admin']);
+export const ADMIN_ROLES = Object.freeze(['viewer', 'reviewer', 'admin', 'cinema_partner']);
 
 export const ROLE_PERMISSIONS = Object.freeze({
-  viewer: Object.freeze(['review:read']),
-  reviewer: Object.freeze(['review:read', 'review:decide']),
-  admin: Object.freeze(['review:read', 'review:decide', 'audit:read', 'sessions:revoke_any']),
+  viewer: Object.freeze(['review:read', 'partner_review:read']),
+  reviewer: Object.freeze([
+    'review:read',
+    'review:decide',
+    'partner_review:read',
+    'partner_review:decide',
+  ]),
+  admin: Object.freeze([
+    'review:read',
+    'review:decide',
+    'audit:read',
+    'sessions:revoke_any',
+    'partner_review:read',
+    'partner_review:decide',
+    'partner:manage',
+  ]),
+  cinema_partner: Object.freeze(['partner:read_own', 'partner:submit_own']),
 });
 
 export const DEFAULT_SESSION_TTL_MS = 8 * 60 * 60 * 1000; // 8 hours
@@ -81,9 +95,9 @@ export function createAdminAuthService({
     throw new TypeError('A PostgreSQL pool with query() is required for admin authentication.');
   }
 
-  async function safeAudit(event) {
+  async function safeAudit(event, client = null) {
     if (!auditLog || typeof auditLog.recordEvent !== 'function') return;
-    await auditLog.recordEvent(event);
+    await auditLog.recordEvent({ ...event, client });
   }
 
   async function login({ email, password, clientIp = null, userAgent = null } = {}) {
@@ -284,7 +298,7 @@ export function createAdminAuthService({
     return { loggedOut: Boolean(revoked) };
   }
 
-  async function revokeUserSessions({ targetUserId, actor, clientIp = null } = {}) {
+  async function revokeUserSessions({ targetUserId, actor, clientIp = null, client = null } = {}) {
     if (!actor || !actor.id) {
       throw new AuthError('UNAUTHORIZED', 401, 'Authentication required.');
     }
@@ -293,7 +307,8 @@ export function createAdminAuthService({
       throw new AuthError('FORBIDDEN', 403, 'Insufficient role to revoke another user\'s sessions.');
     }
     const nowIso = new Date(nowFn()).toISOString();
-    const res = await pool.query(
+    const runner = client && typeof client.query === 'function' ? client : pool;
+    const res = await runner.query(
       `UPDATE admin_sessions
           SET revoked_at = $2::timestamptz
         WHERE user_id = $1 AND revoked_at IS NULL
@@ -301,14 +316,17 @@ export function createAdminAuthService({
       [effectiveTargetId, nowIso]
     );
     const revokedCount = res.rows.length;
-    await safeAudit({
-      actor,
-      action: 'auth.session_revoked',
-      targetType: 'admin_user',
-      targetId: effectiveTargetId,
-      requestIpHash: hashClientIp(clientIp, ipHashSalt),
-      metadata: { revokedCount },
-    });
+    await safeAudit(
+      {
+        actor,
+        action: 'auth.session_revoked',
+        targetType: 'admin_user',
+        targetId: effectiveTargetId,
+        requestIpHash: hashClientIp(clientIp, ipHashSalt),
+        metadata: { revokedCount },
+      },
+      client
+    );
     return { revokedCount, targetUserId: effectiveTargetId };
   }
 
@@ -318,6 +336,7 @@ export function createAdminAuthService({
     password,
     role,
     actor = { id: null, email: 'cli-bootstrap', role: 'system' },
+    client = null,
   } = {}) {
     const cleanEmail = normalizeEmail(email);
     if (!EMAIL_RE.test(cleanEmail) || cleanEmail.length > 254) {
@@ -332,20 +351,24 @@ export function createAdminAuthService({
     }
 
     const passwordHash = await hashPassword(password);
-    const res = await pool.query(
+    const runner = client && typeof client.query === 'function' ? client : pool;
+    const res = await runner.query(
       `INSERT INTO admin_users (email, display_name, password_hash, role, is_active)
        VALUES ($1, $2, $3, $4, TRUE)
        RETURNING id, email, display_name, role, is_active, created_at`,
       [cleanEmail, cleanName, passwordHash, role]
     );
     const created = res.rows[0];
-    await safeAudit({
-      actor,
-      action: 'user.created',
-      targetType: 'admin_user',
-      targetId: created.id,
-      newState: { email: created.email, displayName: created.display_name, role: created.role },
-    });
+    await safeAudit(
+      {
+        actor,
+        action: 'user.created',
+        targetType: 'admin_user',
+        targetId: created.id,
+        newState: { email: created.email, displayName: created.display_name, role: created.role },
+      },
+      client
+    );
     return sanitizeUser(created);
   }
 
