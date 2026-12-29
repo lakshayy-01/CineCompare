@@ -50,8 +50,11 @@ export interface HonestPriceDetails {
   feeSourceNote: string | null;
 }
 
+export type SourceType = 'demo' | 'partner' | 'external_provider';
+
 export interface SourceMeta {
   isDemo: boolean;
+  sourceType?: SourceType;
   providerName: string;
   fetchedAt: string;
   isStale: boolean;
@@ -167,6 +170,7 @@ export interface Cinema {
   startingTotalInr: number | null;
   avgConvenienceFeeInr: number | null;
   screenCount: number | null;
+  officialBookingUrl?: string | null;
   isDemo: boolean;
   sourceMeta?: SourceMeta;
 }

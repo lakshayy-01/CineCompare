@@ -10,6 +10,7 @@ import {
 } from './auth/sessionService.mjs';
 import { createDbPool, resolveDbDataScope } from './db/client.mjs';
 import { createCinemaDbRepository } from './db/repository.mjs';
+import { createPartnerService, PartnerError } from './partners/partnerService.mjs';
 import { createTmdbMovieMatchReview } from './providers/tmdb/matching.mjs';
 import {
   createTmdbMetadataConnector,
@@ -38,6 +39,7 @@ const PROVIDER_NAME = process.env.CINECOMPARE_PROVIDER_NAME || '';
 const MAX_REQUEST_URL_LENGTH = 2048;
 const DEFAULT_TMDB_PREVIEW_CACHE_TTL_MS = 15 * 60 * 1000;
 const MAX_REVIEW_BODY_BYTES = 16 * 1024;
+const MAX_PARTNER_BODY_BYTES = 32 * 1024;
 const MAX_AUTH_BODY_BYTES = 4 * 1024;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const PROVIDER_NAME_RE = /^[a-z0-9_-]{1,64}$/i;
@@ -346,6 +348,7 @@ export function createProxyServer(options = {}) {
   let matchingService = options.matchingService ?? null;
   let auditLogService = options.auditLogService ?? null;
   let authService = options.authService ?? null;
+  let partnerService = options.partnerService ?? null;
   let dbInitError = null;
   let dbScope = null;
   const allowedOrigins = parseAllowedOrigins(options.allowedOrigins ?? ALLOWED_ORIGIN);
@@ -480,6 +483,13 @@ export function createProxyServer(options = {}) {
           nowFn,
         });
       }
+      if (!partnerService) {
+        partnerService = createPartnerService({
+          pool,
+          authService,
+          auditLog: auditLogService,
+        });
+      }
     } catch (err) {
       dbInitError = err instanceof Error ? err.message : 'Database initialization error.';
     }
@@ -510,6 +520,8 @@ export function createProxyServer(options = {}) {
       const q = parsedUrl.searchParams;
       const isReviewRoute = pathname.startsWith('/api/review/tmdb/');
       const isAuthRoute = pathname.startsWith('/api/auth/admin/');
+      const isPartnerRoute = pathname.startsWith('/api/partner/');
+      const isAdminPartnerRoute = pathname.startsWith('/api/admin/partners/');
       const protectedCors = {
         methods: 'GET, POST, OPTIONS',
         headers: 'Content-Type, Accept, Authorization',
@@ -525,6 +537,8 @@ export function createProxyServer(options = {}) {
           pathname === '/api/auth/admin/revoke-sessions'
         ) {
           sendOptions(res, 'POST, OPTIONS', 'Content-Type, Accept, Authorization');
+        } else if (isPartnerRoute || isAdminPartnerRoute) {
+          sendOptions(res, 'GET, POST, OPTIONS', 'Content-Type, Accept, Authorization');
         } else if (isReviewRoute || isAuthRoute) {
           sendOptions(res, 'GET, OPTIONS', 'Content-Type, Accept, Authorization');
         } else {
@@ -1253,6 +1267,384 @@ export function createProxyServer(options = {}) {
         }
       }
 
+      // Cinema Partner Dashboard & Admin Partner Review APIs (DB-backed session auth + strict RBAC).
+      if (isPartnerRoute || isAdminPartnerRoute) {
+        const partnerCors = {
+          methods: 'GET, POST, OPTIONS',
+          headers: 'Content-Type, Accept, Authorization',
+        };
+        const reviewRate = consumeReviewRateLimit(req);
+        if (!reviewRate.allowed) {
+          sendJsonForReq(
+            req,
+            res,
+            429,
+            {
+              error: 'RATE_LIMITED',
+              message: 'Too many partner API requests. Please retry after the indicated delay.',
+            },
+            {
+              'Retry-After': String(reviewRate.retryAfterSeconds),
+              'X-RateLimit-Limit': String(reviewRateLimitMax),
+              'X-RateLimit-Remaining': '0',
+            },
+            partnerCors
+          );
+          return;
+        }
+
+        if (!authService || !partnerService) {
+          sendJsonForReq(
+            req,
+            res,
+            501,
+            {
+              error: 'PARTNER_API_NOT_CONFIGURED',
+              message:
+                'Cinema partner API is disabled: DB-backed authentication (DATABASE_URL) is not configured server-side.',
+            },
+            {},
+            partnerCors
+          );
+          return;
+        }
+
+        let authenticated;
+        try {
+          const providedToken = extractBearerToken(req);
+          authenticated = await authService.authenticateSession(providedToken);
+        } catch (err) {
+          if (err instanceof AuthError) {
+            sendJsonForReq(
+              req,
+              res,
+              err.status,
+              { error: err.code, message: err.message },
+              { 'WWW-Authenticate': 'Bearer' },
+              partnerCors
+            );
+            return;
+          }
+          sendJsonForReq(
+            req,
+            res,
+            500,
+            { error: 'INTERNAL_SERVER_ERROR', message: 'Authentication verification failed.' },
+            {},
+            partnerCors
+          );
+          return;
+        }
+
+        const requireJsonBody = async () => {
+          const contentType = String(req.headers?.['content-type'] ?? '').trim().toLowerCase();
+          if (!/^application\/json(?:\s*;|$)/.test(contentType)) {
+            sendJsonForReq(
+              req,
+              res,
+              415,
+              { error: 'UNSUPPORTED_MEDIA_TYPE', message: 'Content-Type must be application/json.' },
+              {},
+              partnerCors
+            );
+            return null;
+          }
+          return readJsonBody(req, MAX_PARTNER_BODY_BYTES);
+        };
+
+        const denyForbidden = (msg) => {
+          sendJsonForReq(req, res, 403, { error: 'FORBIDDEN', message: msg }, {}, partnerCors);
+        };
+
+        const clientIp = resolveClientIp(req, trustedProxyIps);
+        const requestIpHash = hashClientIp(clientIp, ipHashSalt);
+
+        try {
+          if (isPartnerRoute) {
+            if (pathname === '/api/partner/cinemas') {
+              if (req.method !== 'GET') {
+                sendJsonForReq(req, res, 405, { error: 'METHOD_NOT_ALLOWED', message: 'Use GET.' }, { Allow: 'GET, OPTIONS' }, partnerCors);
+                return;
+              }
+              if (!hasPermission(authenticated.user.role, 'partner:read_own')) {
+                denyForbidden('Only cinema_partner accounts can access partner cinema lists.');
+                return;
+              }
+              const items = await partnerService.listAssignedCinemas({ user: authenticated.user });
+              sendJsonForReq(req, res, 200, { items, sourceType: 'partner', isDemo: false }, {}, partnerCors);
+              return;
+            }
+
+            const workspaceMatch = pathname.match(/^\/api\/partner\/cinemas\/([^/]+)\/workspace$/);
+            if (workspaceMatch) {
+              if (req.method !== 'GET') {
+                sendJsonForReq(req, res, 405, { error: 'METHOD_NOT_ALLOWED', message: 'Use GET.' }, { Allow: 'GET, OPTIONS' }, partnerCors);
+                return;
+              }
+              if (!hasPermission(authenticated.user.role, 'partner:read_own')) {
+                denyForbidden('Only cinema_partner accounts can access cinema workspaces.');
+                return;
+              }
+              const cinemaId = decodeURIComponent(workspaceMatch[1]);
+              const workspace = await partnerService.getAssignedCinemaWorkspace({
+                user: authenticated.user,
+                cinemaId,
+              });
+              sendJsonForReq(req, res, 200, workspace, {}, partnerCors);
+              return;
+            }
+
+            const submitMatch = pathname.match(/^\/api\/partner\/cinemas\/([^/]+)\/submissions$/);
+            if (submitMatch) {
+              if (req.method !== 'POST') {
+                sendJsonForReq(req, res, 405, { error: 'METHOD_NOT_ALLOWED', message: 'Use POST.' }, { Allow: 'POST, OPTIONS' }, partnerCors);
+                return;
+              }
+              if (!hasPermission(authenticated.user.role, 'partner:submit_own')) {
+                denyForbidden('Only cinema_partner accounts can submit cinema updates.');
+                return;
+              }
+              const body = await requireJsonBody();
+              if (!body) return;
+              const cinemaId = decodeURIComponent(submitMatch[1]);
+              const submission = await partnerService.createSubmission({
+                user: authenticated.user,
+                cinemaId,
+                submissionType: body.submissionType,
+                targetSlotKey: body.targetSlotKey ?? null,
+                payload: body.payload,
+                partnerNote: body.partnerNote ?? null,
+                requestIpHash,
+              });
+              sendJsonForReq(
+                req,
+                res,
+                201,
+                { submission, requiresAdminApproval: true, sourceType: 'partner', isDemo: false },
+                {},
+                partnerCors
+              );
+              return;
+            }
+
+            const updateSubMatch = pathname.match(/^\/api\/partner\/submissions\/([^/]+)$/);
+            if (updateSubMatch) {
+              if (req.method !== 'POST') {
+                sendJsonForReq(req, res, 405, { error: 'METHOD_NOT_ALLOWED', message: 'Use POST.' }, { Allow: 'POST, OPTIONS' }, partnerCors);
+                return;
+              }
+              if (!hasPermission(authenticated.user.role, 'partner:submit_own')) {
+                denyForbidden('Only cinema_partner accounts can edit pending submissions.');
+                return;
+              }
+              const body = await requireJsonBody();
+              if (!body) return;
+              const submissionId = decodeURIComponent(updateSubMatch[1]);
+              const submission = await partnerService.updatePendingSubmission({
+                user: authenticated.user,
+                submissionId,
+                payload: body.payload,
+                partnerNote: body.partnerNote ?? null,
+                requestIpHash,
+              });
+              sendJsonForReq(
+                req,
+                res,
+                200,
+                { submission, requiresAdminApproval: true, sourceType: 'partner', isDemo: false },
+                {},
+                partnerCors
+              );
+              return;
+            }
+
+            sendJsonForReq(req, res, 404, { error: 'NOT_FOUND', path: pathname, message: 'Unknown partner endpoint.' }, {}, partnerCors);
+            return;
+          }
+
+          // Admin / Reviewer partner management routes
+          if (pathname === '/api/admin/partners/users') {
+            if (!hasPermission(authenticated.user.role, 'partner:manage')) {
+              denyForbidden('Admin role is required to manage partner accounts.');
+              return;
+            }
+            if (req.method === 'GET') {
+              const items = await partnerService.listPartnerAccounts();
+              sendJsonForReq(req, res, 200, { items, isDemo: false }, {}, partnerCors);
+              return;
+            }
+            if (req.method === 'POST') {
+              const body = await requireJsonBody();
+              if (!body) return;
+              const user = await partnerService.createPartnerAccount({
+                email: body.email,
+                displayName: body.displayName,
+                password: body.password,
+                cinemaIds: body.cinemaIds ?? [],
+                actor: authenticated.user,
+                requestIpHash,
+              });
+              sendJsonForReq(req, res, 201, { user, isDemo: false }, {}, partnerCors);
+              return;
+            }
+            sendJsonForReq(req, res, 405, { error: 'METHOD_NOT_ALLOWED', message: 'Use GET or POST.' }, { Allow: 'GET, POST, OPTIONS' }, partnerCors);
+            return;
+          }
+
+          const statusMatch = pathname.match(/^\/api\/admin\/partners\/users\/([^/]+)\/status$/);
+          if (statusMatch) {
+            if (req.method !== 'POST') {
+              sendJsonForReq(req, res, 405, { error: 'METHOD_NOT_ALLOWED', message: 'Use POST.' }, { Allow: 'POST, OPTIONS' }, partnerCors);
+              return;
+            }
+            if (!hasPermission(authenticated.user.role, 'partner:manage')) {
+              denyForbidden('Admin role is required to activate or deactivate partner accounts.');
+              return;
+            }
+            const body = await requireJsonBody();
+            if (!body) return;
+            const userId = decodeURIComponent(statusMatch[1]);
+            const result = await partnerService.updatePartnerAccountStatus({
+              userId,
+              isActive: body.isActive,
+              actor: authenticated.user,
+              requestIpHash,
+            });
+            sendJsonForReq(req, res, 200, result, {}, partnerCors);
+            return;
+          }
+
+          if (pathname === '/api/admin/partners/cinemas') {
+            if (req.method !== 'GET') {
+              sendJsonForReq(req, res, 405, { error: 'METHOD_NOT_ALLOWED', message: 'Use GET.' }, { Allow: 'GET, OPTIONS' }, partnerCors);
+              return;
+            }
+            if (!hasPermission(authenticated.user.role, 'partner:manage')) {
+              denyForbidden('Admin role is required to list provider cinemas for assignment.');
+              return;
+            }
+            const items = await partnerService.listProviderCinemas();
+            sendJsonForReq(req, res, 200, { items, dataSource: 'provider', isDemo: false }, {}, partnerCors);
+            return;
+          }
+
+          if (pathname === '/api/admin/partners/assignments') {
+            if (req.method !== 'POST') {
+              sendJsonForReq(req, res, 405, { error: 'METHOD_NOT_ALLOWED', message: 'Use POST.' }, { Allow: 'POST, OPTIONS' }, partnerCors);
+              return;
+            }
+            if (!hasPermission(authenticated.user.role, 'partner:manage')) {
+              denyForbidden('Admin role is required to assign cinemas to partners.');
+              return;
+            }
+            const body = await requireJsonBody();
+            if (!body) return;
+            const assignment = await partnerService.assignCinemaToPartner({
+              userId: body.userId,
+              cinemaId: body.cinemaId,
+              actor: authenticated.user,
+              requestIpHash,
+            });
+            sendJsonForReq(req, res, 200, { assignment, isDemo: false }, {}, partnerCors);
+            return;
+          }
+
+          if (pathname === '/api/admin/partners/assignments/remove') {
+            if (req.method !== 'POST') {
+              sendJsonForReq(req, res, 405, { error: 'METHOD_NOT_ALLOWED', message: 'Use POST.' }, { Allow: 'POST, OPTIONS' }, partnerCors);
+              return;
+            }
+            if (!hasPermission(authenticated.user.role, 'partner:manage')) {
+              denyForbidden('Admin role is required to remove cinema assignments.');
+              return;
+            }
+            const body = await requireJsonBody();
+            if (!body) return;
+            const result = await partnerService.unassignCinemaFromPartner({
+              userId: body.userId,
+              cinemaId: body.cinemaId,
+              actor: authenticated.user,
+              requestIpHash,
+            });
+            sendJsonForReq(req, res, 200, result, {}, partnerCors);
+            return;
+          }
+
+          if (pathname === '/api/admin/partners/submissions') {
+            if (req.method !== 'GET') {
+              sendJsonForReq(req, res, 405, { error: 'METHOD_NOT_ALLOWED', message: 'Use GET.' }, { Allow: 'GET, OPTIONS' }, partnerCors);
+              return;
+            }
+            if (!hasPermission(authenticated.user.role, 'partner_review:read')) {
+              denyForbidden('Reviewer, viewer, or admin role is required to inspect partner submissions.');
+              return;
+            }
+            const limitRes = parseBoundedLimit(q.get('limit'), 50, 100);
+            if (!limitRes.ok) {
+              sendJsonForReq(req, res, 400, { error: 'INVALID_LIMIT', message: 'limit must be an integer between 1 and 100.' }, {}, partnerCors);
+              return;
+            }
+            const status = q.get('status') || 'pending';
+            const items = await partnerService.listSubmissionsForReview({ status, limit: limitRes.value });
+            sendJsonForReq(req, res, 200, { items, status, sourceType: 'partner', isDemo: false }, {}, partnerCors);
+            return;
+          }
+
+          const decisionMatch = pathname.match(/^\/api\/admin\/partners\/submissions\/([^/]+)\/decision$/);
+          if (decisionMatch) {
+            if (req.method !== 'POST') {
+              sendJsonForReq(req, res, 405, { error: 'METHOD_NOT_ALLOWED', message: 'Use POST.' }, { Allow: 'POST, OPTIONS' }, partnerCors);
+              return;
+            }
+            if (!hasPermission(authenticated.user.role, 'partner_review:decide')) {
+              denyForbidden('Reviewer or admin role is required to approve or reject submissions.');
+              return;
+            }
+            const body = await requireJsonBody();
+            if (!body) return;
+            const submissionId = decodeURIComponent(decisionMatch[1]);
+            const submission = await partnerService.reviewSubmission({
+              submissionId,
+              decision: body.decision,
+              reviewNote: body.reviewNote ?? null,
+              actor: authenticated.user,
+              requestIpHash,
+            });
+            sendJsonForReq(req, res, 200, { submission, sourceType: 'partner', isDemo: false }, {}, partnerCors);
+            return;
+          }
+
+          sendJsonForReq(req, res, 404, { error: 'NOT_FOUND', path: pathname, message: 'Unknown admin partner endpoint.' }, {}, partnerCors);
+          return;
+        } catch (err) {
+          if (err instanceof PayloadTooLargeError) {
+            sendJsonForReq(req, res, 413, { error: 'PAYLOAD_TOO_LARGE', message: err.message }, {}, partnerCors);
+            return;
+          }
+          if (err instanceof InvalidJsonBodyError) {
+            sendJsonForReq(req, res, 400, { error: 'INVALID_JSON', message: err.message }, {}, partnerCors);
+            return;
+          }
+          if (err instanceof PartnerError) {
+            sendJsonForReq(req, res, err.status, { error: err.code, message: err.message }, {}, partnerCors);
+            return;
+          }
+          sendJsonForReq(
+            req,
+            res,
+            500,
+            {
+              error: 'INTERNAL_SERVER_ERROR',
+              message: 'Partner request failed.',
+              timestamp: new Date().toISOString(),
+            },
+            {},
+            partnerCors
+          );
+          return;
+        }
+      }
+
       if (req.method !== 'GET') {
         sendJson(res, 405, {
           error: 'METHOD_NOT_ALLOWED',
@@ -1288,6 +1680,7 @@ export function createProxyServer(options = {}) {
           tmdbPreviewConfigured: Boolean(tmdbConnector?.isConfigured?.()?.configured),
           authConfigured: Boolean(authService),
           reviewApiConfigured: Boolean(authService && matchingService),
+          partnerApiConfigured: Boolean(authService && partnerService),
           staticReviewTokenDeprecated: true,
           timestamp: new Date().toISOString(),
         });

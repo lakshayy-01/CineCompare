@@ -1,3 +1,4 @@
+import { sanitizeBookingUrl } from '../sync/contracts.mjs';
 import { resolveDbDataScope, resolveStaleAfterMinutes } from './client.mjs';
 
 const APP_TIMEZONE = 'Asia/Kolkata';
@@ -57,14 +58,22 @@ function formatIsoDate(dateKey, todayKey = getTodayIstDateKey()) {
 }
 
 function buildSourceMeta(
-  { isDemo, providerName, fetchedAt, attributionText, attributionUrl, pricingCompleteness },
+  { isDemo, providerName, sourceType, fetchedAt, attributionText, attributionUrl, pricingCompleteness },
   staleAfterMinutes
 ) {
   const isoFetchedAt = fetchedAt ? new Date(fetchedAt).toISOString() : new Date().toISOString();
   const ageMs = fetchedAt ? Date.now() - new Date(fetchedAt).getTime() : Infinity;
   const isStale = !Number.isFinite(ageMs) || ageMs > staleAfterMinutes * 60 * 1000;
+  const resolvedSourceType =
+    sourceType ??
+    (isDemo
+      ? 'demo'
+      : providerName === 'cinema-partner'
+        ? 'partner'
+        : 'external_provider');
   return {
     isDemo: Boolean(isDemo),
+    sourceType: resolvedSourceType,
     providerName: providerName || (isDemo ? 'CineCompare Illustrative Demo Dataset' : 'Configured Provider'),
     fetchedAt: isoFetchedAt,
     isStale,
@@ -125,6 +134,7 @@ function mapMovieRow(row, availableCityKeys, lowestPriceInfo, staleAfterMinutes)
     sourceMeta: buildSourceMeta(
       {
         isDemo: row.is_demo,
+        sourceType: row.source_type,
         providerName: row.provider_name,
         fetchedAt: row.last_synced_at ?? row.updated_at,
         attributionText: row.attribution_text,
@@ -165,10 +175,12 @@ function mapCinemaRow(row, originCoords, originLabel, localityFilter, startingTo
       row.screen_count !== null && row.screen_count !== undefined
         ? Number(row.screen_count)
         : null,
+    officialBookingUrl: sanitizeBookingUrl(row.official_booking_url),
     isDemo: Boolean(row.is_demo),
     sourceMeta: buildSourceMeta(
       {
         isDemo: row.is_demo,
+        sourceType: row.source_type,
         providerName: row.provider_name,
         fetchedAt: row.last_synced_at ?? row.updated_at,
         attributionText: row.attribution_text,
@@ -447,10 +459,33 @@ export function createCinemaDbRepository(pool, options = {}) {
       const todayKey = getTodayIstDateKey();
 
       const res = await pool.query(
-        `SELECT cin.*, c.city_key,
+        `SELECT cin.id, cin.cinema_key, cin.city_id, cin.locality_id,
+                COALESCE(cpp.name, cin.name) AS name,
+                COALESCE(cpp.brand, cin.brand) AS brand,
+                cin.is_brand_verified,
+                COALESCE(cpp.area, cin.area) AS area,
+                COALESCE(cpp.address, cin.address) AS address,
+                cin.lat, cin.lng,
+                CASE WHEN cpp.cinema_id IS NOT NULL AND array_length(cpp.formats, 1) > 0
+                     THEN cpp.formats ELSE cin.formats END AS formats,
+                CASE WHEN cpp.cinema_id IS NOT NULL AND array_length(cpp.amenities, 1) > 0
+                     THEN cpp.amenities ELSE cin.amenities END AS amenities,
+                cin.rating,
+                COALESCE(NULLIF(cpp.base_fee_note, ''), cin.base_fee_note) AS base_fee_note,
+                cin.avg_convenience_fee_paise,
+                COALESCE(cpp.screen_count, cin.screen_count) AS screen_count,
+                COALESCE(cpp.official_booking_url, cin.official_booking_url) AS official_booking_url,
+                cin.is_active, cin.data_source, cin.is_demo,
+                COALESCE(cpp.source_type, cin.source_type) AS source_type,
+                cin.provider_name,
+                GREATEST(cin.last_synced_at, cpp.approved_at) AS last_synced_at,
+                GREATEST(cin.updated_at, cpp.updated_at) AS updated_at,
+                c.city_key,
                 MIN(s.final_payable_paise) AS min_final_paise
          FROM cinemas cin
          JOIN cities c ON c.id = cin.city_id AND c.data_source = cin.data_source
+         LEFT JOIN cinema_partner_profiles cpp
+           ON cpp.cinema_id = cin.id AND cpp.city_id = cin.city_id AND cpp.data_source = cin.data_source
          LEFT JOIN showtimes s
            ON s.cinema_id = cin.id
           AND s.city_id = cin.city_id
@@ -458,7 +493,7 @@ export function createCinemaDbRepository(pool, options = {}) {
           AND s.is_active = TRUE
           AND s.show_date = $3::date
          WHERE c.city_key = $1 AND cin.data_source = $2 AND cin.is_active = TRUE
-         GROUP BY cin.id, c.city_key`,
+         GROUP BY cin.id, cpp.cinema_id, c.city_key`,
         [cityId, dataSource, todayKey]
       );
 
@@ -487,10 +522,33 @@ export function createCinemaDbRepository(pool, options = {}) {
     async getCinemaById(cinemaKey, origin) {
       const todayKey = getTodayIstDateKey();
       const res = await pool.query(
-        `SELECT cin.*, c.city_key, c.lat AS city_lat, c.lng AS city_lng, c.name AS city_name,
+        `SELECT cin.id, cin.cinema_key, cin.city_id, cin.locality_id,
+                COALESCE(cpp.name, cin.name) AS name,
+                COALESCE(cpp.brand, cin.brand) AS brand,
+                cin.is_brand_verified,
+                COALESCE(cpp.area, cin.area) AS area,
+                COALESCE(cpp.address, cin.address) AS address,
+                cin.lat, cin.lng,
+                CASE WHEN cpp.cinema_id IS NOT NULL AND array_length(cpp.formats, 1) > 0
+                     THEN cpp.formats ELSE cin.formats END AS formats,
+                CASE WHEN cpp.cinema_id IS NOT NULL AND array_length(cpp.amenities, 1) > 0
+                     THEN cpp.amenities ELSE cin.amenities END AS amenities,
+                cin.rating,
+                COALESCE(NULLIF(cpp.base_fee_note, ''), cin.base_fee_note) AS base_fee_note,
+                cin.avg_convenience_fee_paise,
+                COALESCE(cpp.screen_count, cin.screen_count) AS screen_count,
+                COALESCE(cpp.official_booking_url, cin.official_booking_url) AS official_booking_url,
+                cin.is_active, cin.data_source, cin.is_demo,
+                COALESCE(cpp.source_type, cin.source_type) AS source_type,
+                cin.provider_name,
+                GREATEST(cin.last_synced_at, cpp.approved_at) AS last_synced_at,
+                GREATEST(cin.updated_at, cpp.updated_at) AS updated_at,
+                c.city_key, c.lat AS city_lat, c.lng AS city_lng, c.name AS city_name,
                 MIN(s.final_payable_paise) AS min_final_paise
          FROM cinemas cin
          JOIN cities c ON c.id = cin.city_id AND c.data_source = cin.data_source
+         LEFT JOIN cinema_partner_profiles cpp
+           ON cpp.cinema_id = cin.id AND cpp.city_id = cin.city_id AND cpp.data_source = cin.data_source
          LEFT JOIN showtimes s
            ON s.cinema_id = cin.id
           AND s.city_id = cin.city_id
@@ -498,7 +556,7 @@ export function createCinemaDbRepository(pool, options = {}) {
           AND s.is_active = TRUE
           AND s.show_date = $3::date
          WHERE cin.cinema_key = $1 AND cin.data_source = $2 AND cin.is_active = TRUE
-         GROUP BY cin.id, c.city_key, c.lat, c.lng, c.name
+         GROUP BY cin.id, cpp.cinema_id, c.city_key, c.lat, c.lng, c.name
          LIMIT 1`,
         [cinemaKey, dataSource, todayKey]
       );
@@ -579,6 +637,7 @@ export function createCinemaDbRepository(pool, options = {}) {
             sourceMeta: buildSourceMeta(
               {
                 isDemo: row.is_demo,
+                sourceType: row.source_type,
                 providerName: row.provider_name,
                 fetchedAt: row.fetched_at,
                 attributionText: row.attribution_text,
@@ -693,6 +752,7 @@ export function createCinemaDbRepository(pool, options = {}) {
           sourceMeta: buildSourceMeta(
             {
               isDemo: row.is_demo,
+              sourceType: row.source_type,
               providerName: row.provider_name,
               fetchedAt: row.fetched_at,
               attributionText: row.attribution_text,
