@@ -1,4 +1,5 @@
 import { isIP } from 'node:net';
+import { executePartnerConnectorProbe } from './connectorBase.mjs';
 import {
   ALLOWED_AUTH_SCHEMES,
   CredentialConfigError,
@@ -8,6 +9,12 @@ import {
   validateAuthHeaderName,
   validatePartnerCredentialEnvVar,
 } from './credentials.mjs';
+import {
+  assertSafeEncodedPath,
+  isBlockedHostname,
+  isBlockedIpAddress,
+  PartnerHttpError,
+} from './outboundHttp.mjs';
 
 export const ALLOWED_INTEGRATION_MODES = new Set([
   'manual_portal',
@@ -35,37 +42,6 @@ export class PartnerIntegrationError extends Error {
     this.code = code;
     this.status = status;
   }
-}
-
-function isBlockedIpv4(ip) {
-  const parts = ip.split('.').map(Number);
-  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
-    return true;
-  }
-  const [a, b] = parts;
-  if (a === 0 || a === 10 || a === 127) return true;
-  if (a === 169 && b === 254) return true; // link-local / cloud metadata
-  if (a === 172 && b >= 16 && b <= 31) return true; // RFC1918
-  if (a === 192 && b === 168) return true; // RFC1918
-  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
-  if (a >= 224) return true; // multicast / reserved
-  return false;
-}
-
-function isBlockedIpv6(rawIp) {
-  const ip = rawIp.toLowerCase().replace(/^\[|\]$/g, '');
-  if (ip === '::' || ip === '::1') return true;
-  if (ip.startsWith('fc') || ip.startsWith('fd')) return true; // ULA
-  if (ip.startsWith('fe8') || ip.startsWith('fe9') || ip.startsWith('fea') || ip.startsWith('feb')) {
-    return true; // link-local
-  }
-  if (ip.startsWith('ff')) return true; // multicast
-  if (ip.startsWith('::ffff:')) {
-    const mapped = ip.slice('::ffff:'.length);
-    if (isIP(mapped) === 4) return isBlockedIpv4(mapped);
-    return true;
-  }
-  return false;
 }
 
 /**
@@ -123,13 +99,7 @@ export function validatePartnerBaseUrl(rawUrl) {
     throw new PartnerIntegrationError('INVALID_BASE_URL', 400, 'baseUrl must include a valid host.');
   }
 
-  if (
-    bareHost === 'localhost' ||
-    bareHost.endsWith('.localhost') ||
-    bareHost.endsWith('.local') ||
-    bareHost.endsWith('.internal') ||
-    bareHost.endsWith('.home.arpa')
-  ) {
+  if (isBlockedHostname(bareHost)) {
     throw new PartnerIntegrationError(
       'FORBIDDEN_BASE_URL_HOST',
       400,
@@ -137,20 +107,23 @@ export function validatePartnerBaseUrl(rawUrl) {
     );
   }
 
-  const ipVersion = isIP(bareHost);
-  if (ipVersion === 4 && isBlockedIpv4(bareHost)) {
+  if (isIP(bareHost) && isBlockedIpAddress(bareHost)) {
     throw new PartnerIntegrationError(
       'FORBIDDEN_BASE_URL_HOST',
       400,
-      'Private, loopback, or link-local IPv4 addresses are not permitted for partner baseUrl.'
+      'Private, loopback, or link-local IP addresses are not permitted for partner baseUrl.'
     );
   }
-  if (ipVersion === 6 && isBlockedIpv6(bareHost)) {
-    throw new PartnerIntegrationError(
-      'FORBIDDEN_BASE_URL_HOST',
-      400,
-      'Private, loopback, or link-local IPv6 addresses are not permitted for partner baseUrl.'
-    );
+
+  const rawBasePathMatch = trimmed.match(/^https:\/\/[^/?#]+([^?#]*)/i);
+  try {
+    if (rawBasePathMatch?.[1]) assertSafeEncodedPath(rawBasePathMatch[1]);
+    assertSafeEncodedPath(parsed.pathname);
+  } catch (err) {
+    if (err instanceof PartnerHttpError) {
+      throw new PartnerIntegrationError('INVALID_BASE_URL', 400, err.message);
+    }
+    throw err;
   }
 
   return parsed.toString().replace(/\/+$/, '');
@@ -431,6 +404,8 @@ export function createPartnerIntegrationService({
   env = process.env,
   nowFn = () => Date.now(),
   probeFn = null,
+  connectorRegistry = null,
+  httpClientOptions = {},
 } = {}) {
   if (!pool || typeof pool.query !== 'function' || typeof pool.connect !== 'function') {
     throw new TypeError('A PostgreSQL pool with query() and connect() is required.');
@@ -825,6 +800,26 @@ export function createPartnerIntegrationService({
             validationMessage = credHandle.redact(
               probeErr?.message ?? 'Partner connectivity probe threw an error.'
             );
+          }
+        } else if (connectorRegistry?.has?.(row.provider_name)) {
+          const probeResult = await executePartnerConnectorProbe({
+            registry: connectorRegistry,
+            integration: prevFormatted,
+            credentialHandle: credHandle,
+            timeoutMs: Number(row.timeout_ms),
+            httpClientOptions,
+          });
+          if (probeResult.ok) {
+            nextStatus = 'verified';
+            nextFailures = 0;
+            ok = true;
+            validationCode = probeResult.code;
+            validationMessage = credHandle.redact(probeResult.message);
+          } else {
+            nextFailures += 1;
+            nextStatus = nextFailures >= 3 ? 'error' : 'degraded';
+            validationCode = probeResult.code;
+            validationMessage = credHandle.redact(probeResult.message);
           }
         } else {
           // Honest default: never fabricate live connectivity without a registered connector.

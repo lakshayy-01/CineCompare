@@ -61,6 +61,9 @@ jobs:
       - name: Run Phase 8A partner integration tests (mocked; no network)
         run: npm run test:partner-integrations
 
+      - name: Run Phase 8B.1 partner connector foundation tests (mocked; no network)
+        run: npm run test:partner-connectors
+
       - name: Production build (demo mode)
         run: npm run build
 
