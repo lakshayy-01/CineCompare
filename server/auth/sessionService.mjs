@@ -25,6 +25,8 @@ export const ROLE_PERMISSIONS = Object.freeze({
     'partner_review:read',
     'partner_review:decide',
     'partner:manage',
+    'partner_integrations:read',
+    'partner_integrations:manage',
   ]),
   cinema_partner: Object.freeze(['partner:read_own', 'partner:submit_own']),
 });

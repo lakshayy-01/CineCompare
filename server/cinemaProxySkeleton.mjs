@@ -10,6 +10,10 @@ import {
 } from './auth/sessionService.mjs';
 import { createDbPool, resolveDbDataScope } from './db/client.mjs';
 import { createCinemaDbRepository } from './db/repository.mjs';
+import {
+  createPartnerIntegrationService,
+  PartnerIntegrationError,
+} from './partners/integrationService.mjs';
 import { createPartnerService, PartnerError } from './partners/partnerService.mjs';
 import { createTmdbMovieMatchReview } from './providers/tmdb/matching.mjs';
 import {
@@ -349,6 +353,7 @@ export function createProxyServer(options = {}) {
   let auditLogService = options.auditLogService ?? null;
   let authService = options.authService ?? null;
   let partnerService = options.partnerService ?? null;
+  let partnerIntegrationService = options.partnerIntegrationService ?? null;
   let dbInitError = null;
   let dbScope = null;
   const allowedOrigins = parseAllowedOrigins(options.allowedOrigins ?? ALLOWED_ORIGIN);
@@ -490,6 +495,13 @@ export function createProxyServer(options = {}) {
           auditLog: auditLogService,
         });
       }
+      if (!partnerIntegrationService) {
+        partnerIntegrationService = createPartnerIntegrationService({
+          pool,
+          auditLog: auditLogService,
+          nowFn,
+        });
+      }
     } catch (err) {
       dbInitError = err instanceof Error ? err.message : 'Database initialization error.';
     }
@@ -522,6 +534,9 @@ export function createProxyServer(options = {}) {
       const isAuthRoute = pathname.startsWith('/api/auth/admin/');
       const isPartnerRoute = pathname.startsWith('/api/partner/');
       const isAdminPartnerRoute = pathname.startsWith('/api/admin/partners/');
+      const isPartnerIntegrationRoute =
+        pathname === '/api/admin/partner-integrations' ||
+        pathname.startsWith('/api/admin/partner-integrations/');
       const protectedCors = {
         methods: 'GET, POST, OPTIONS',
         headers: 'Content-Type, Accept, Authorization',
@@ -537,7 +552,7 @@ export function createProxyServer(options = {}) {
           pathname === '/api/auth/admin/revoke-sessions'
         ) {
           sendOptions(res, 'POST, OPTIONS', 'Content-Type, Accept, Authorization');
-        } else if (isPartnerRoute || isAdminPartnerRoute) {
+        } else if (isPartnerRoute || isAdminPartnerRoute || isPartnerIntegrationRoute) {
           sendOptions(res, 'GET, POST, OPTIONS', 'Content-Type, Accept, Authorization');
         } else if (isReviewRoute || isAuthRoute) {
           sendOptions(res, 'GET, OPTIONS', 'Content-Type, Accept, Authorization');
@@ -1262,6 +1277,379 @@ export function createProxyServer(options = {}) {
             },
             {},
             reviewCors
+          );
+          return;
+        }
+      }
+
+      // Admin-only Authorized Partner Integration Registry & Config APIs
+      // (strict DB-backed session auth, RBAC, zero secrets stored or returned).
+      if (isPartnerIntegrationRoute) {
+        const integrationCors = {
+          methods: 'GET, POST, OPTIONS',
+          headers: 'Content-Type, Accept, Authorization',
+        };
+        const intRate = consumeReviewRateLimit(req);
+        if (!intRate.allowed) {
+          sendJsonForReq(
+            req,
+            res,
+            429,
+            {
+              error: 'RATE_LIMITED',
+              message: 'Too many partner integration requests. Please retry after the indicated delay.',
+            },
+            {
+              'Retry-After': String(intRate.retryAfterSeconds),
+              'X-RateLimit-Limit': String(reviewRateLimitMax),
+              'X-RateLimit-Remaining': '0',
+            },
+            integrationCors
+          );
+          return;
+        }
+
+        if (!authService || !partnerIntegrationService) {
+          sendJsonForReq(
+            req,
+            res,
+            501,
+            {
+              error: 'PARTNER_INTEGRATION_API_NOT_CONFIGURED',
+              message:
+                'Partner integration API is disabled: DB-backed authentication (DATABASE_URL) is not configured server-side.',
+            },
+            {},
+            integrationCors
+          );
+          return;
+        }
+
+        let authenticated;
+        try {
+          const providedToken = extractBearerToken(req);
+          authenticated = await authService.authenticateSession(providedToken);
+        } catch (err) {
+          if (err instanceof AuthError) {
+            sendJsonForReq(
+              req,
+              res,
+              err.status,
+              { error: err.code, message: err.message },
+              { 'WWW-Authenticate': 'Bearer' },
+              integrationCors
+            );
+            return;
+          }
+          sendJsonForReq(
+            req,
+            res,
+            500,
+            { error: 'INTERNAL_SERVER_ERROR', message: 'Authentication verification failed.' },
+            {},
+            integrationCors
+          );
+          return;
+        }
+
+        const safeDecodeParam = (raw) => {
+          try {
+            return decodeURIComponent(raw);
+          } catch {
+            return null;
+          }
+        };
+
+        const requireJsonBody = async () => {
+          const contentType = String(req.headers?.['content-type'] ?? '').trim().toLowerCase();
+          if (!/^application\/json(?:\s*;|$)/.test(contentType)) {
+            sendJsonForReq(
+              req,
+              res,
+              415,
+              { error: 'UNSUPPORTED_MEDIA_TYPE', message: 'Content-Type must be application/json.' },
+              {},
+              integrationCors
+            );
+            return null;
+          }
+          return readJsonBody(req, MAX_PARTNER_BODY_BYTES);
+        };
+
+        const denyForbidden = (msg) => {
+          sendJsonForReq(req, res, 403, { error: 'FORBIDDEN', message: msg }, {}, integrationCors);
+        };
+
+        const clientIp = resolveClientIp(req, trustedProxyIps);
+        const requestIpHash = hashClientIp(clientIp, ipHashSalt);
+
+        try {
+          if (pathname === '/api/admin/partner-integrations') {
+            if (req.method === 'GET') {
+              if (!hasPermission(authenticated.user.role, 'partner_integrations:read')) {
+                denyForbidden('Admin role is required to view partner integrations.');
+                return;
+              }
+              const limitRes = parseBoundedLimit(q.get('limit'), 50, 100);
+              if (!limitRes.ok) {
+                sendJsonForReq(
+                  req,
+                  res,
+                  400,
+                  { error: 'INVALID_LIMIT', message: 'limit must be an integer between 1 and 100.' },
+                  {},
+                  integrationCors
+                );
+                return;
+              }
+              const items = await partnerIntegrationService.listIntegrations({
+                status: q.get('status') || null,
+                limit: limitRes.value,
+              });
+              sendJsonForReq(
+                req,
+                res,
+                200,
+                { items, dataSource: 'provider', isDemo: false },
+                {},
+                integrationCors
+              );
+              return;
+            }
+            if (req.method === 'POST') {
+              if (!hasPermission(authenticated.user.role, 'partner_integrations:manage')) {
+                denyForbidden('Admin role is required to create partner integrations.');
+                return;
+              }
+              const body = await requireJsonBody();
+              if (!body) return;
+              const integration = await partnerIntegrationService.createIntegration({
+                payload: body,
+                actor: authenticated.user,
+                requestIpHash,
+              });
+              sendJsonForReq(
+                req,
+                res,
+                201,
+                { integration, requiresManualReview: true, dataSource: 'provider', isDemo: false },
+                {},
+                integrationCors
+              );
+              return;
+            }
+            sendJsonForReq(
+              req,
+              res,
+              405,
+              { error: 'METHOD_NOT_ALLOWED', message: 'Use GET or POST.' },
+              { Allow: 'GET, POST, OPTIONS' },
+              integrationCors
+            );
+            return;
+          }
+
+          const validateMatch = pathname.match(
+            /^\/api\/admin\/partner-integrations\/([^/]+)\/validate$/
+          );
+          if (validateMatch) {
+            if (req.method !== 'POST') {
+              sendJsonForReq(
+                req,
+                res,
+                405,
+                { error: 'METHOD_NOT_ALLOWED', message: 'Use POST.' },
+                { Allow: 'POST, OPTIONS' },
+                integrationCors
+              );
+              return;
+            }
+            if (!hasPermission(authenticated.user.role, 'partner_integrations:manage')) {
+              denyForbidden('Admin role is required to validate partner integrations.');
+              return;
+            }
+            const integrationId = safeDecodeParam(validateMatch[1]);
+            if (integrationId === null) {
+              sendJsonForReq(
+                req,
+                res,
+                400,
+                { error: 'INVALID_REQUEST', message: 'Malformed integration ID encoding.' },
+                {},
+                integrationCors
+              );
+              return;
+            }
+            const result = await partnerIntegrationService.validateIntegrationConnection({
+              integrationId,
+              actor: authenticated.user,
+              requestIpHash,
+            });
+            sendJsonForReq(req, res, 200, result, {}, integrationCors);
+            return;
+          }
+
+          const disableMatch = pathname.match(
+            /^\/api\/admin\/partner-integrations\/([^/]+)\/disable$/
+          );
+          if (disableMatch) {
+            if (req.method !== 'POST') {
+              sendJsonForReq(
+                req,
+                res,
+                405,
+                { error: 'METHOD_NOT_ALLOWED', message: 'Use POST.' },
+                { Allow: 'POST, OPTIONS' },
+                integrationCors
+              );
+              return;
+            }
+            if (!hasPermission(authenticated.user.role, 'partner_integrations:manage')) {
+              denyForbidden('Admin role is required to disable partner integrations.');
+              return;
+            }
+            const integrationId = safeDecodeParam(disableMatch[1]);
+            if (integrationId === null) {
+              sendJsonForReq(
+                req,
+                res,
+                400,
+                { error: 'INVALID_REQUEST', message: 'Malformed integration ID encoding.' },
+                {},
+                integrationCors
+              );
+              return;
+            }
+            let reason = null;
+            const contentType = String(req.headers?.['content-type'] ?? '').trim().toLowerCase();
+            if (contentType) {
+              const body = await requireJsonBody();
+              if (!body) return;
+              reason = body.reason ?? null;
+            }
+            const integration = await partnerIntegrationService.disableIntegration({
+              integrationId,
+              reason,
+              actor: authenticated.user,
+              requestIpHash,
+            });
+            sendJsonForReq(
+              req,
+              res,
+              200,
+              { integration, dataSource: 'provider', isDemo: false },
+              {},
+              integrationCors
+            );
+            return;
+          }
+
+          const itemMatch = pathname.match(/^\/api\/admin\/partner-integrations\/([^/]+)$/);
+          if (itemMatch) {
+            const integrationId = safeDecodeParam(itemMatch[1]);
+            if (integrationId === null) {
+              sendJsonForReq(
+                req,
+                res,
+                400,
+                { error: 'INVALID_REQUEST', message: 'Malformed integration ID encoding.' },
+                {},
+                integrationCors
+              );
+              return;
+            }
+            if (req.method === 'GET') {
+              if (!hasPermission(authenticated.user.role, 'partner_integrations:read')) {
+                denyForbidden('Admin role is required to view partner integrations.');
+                return;
+              }
+              const integration = await partnerIntegrationService.getIntegrationById({
+                integrationId,
+              });
+              sendJsonForReq(
+                req,
+                res,
+                200,
+                { integration, dataSource: 'provider', isDemo: false },
+                {},
+                integrationCors
+              );
+              return;
+            }
+            if (req.method === 'POST') {
+              if (!hasPermission(authenticated.user.role, 'partner_integrations:manage')) {
+                denyForbidden('Admin role is required to update partner integrations.');
+                return;
+              }
+              const body = await requireJsonBody();
+              if (!body) return;
+              const integration = await partnerIntegrationService.updateIntegration({
+                integrationId,
+                payload: body,
+                actor: authenticated.user,
+                requestIpHash,
+              });
+              sendJsonForReq(
+                req,
+                res,
+                200,
+                { integration, requiresManualReview: true, dataSource: 'provider', isDemo: false },
+                {},
+                integrationCors
+              );
+              return;
+            }
+            sendJsonForReq(
+              req,
+              res,
+              405,
+              { error: 'METHOD_NOT_ALLOWED', message: 'Use GET or POST.' },
+              { Allow: 'GET, POST, OPTIONS' },
+              integrationCors
+            );
+            return;
+          }
+
+          sendJsonForReq(
+            req,
+            res,
+            404,
+            { error: 'NOT_FOUND', path: pathname, message: 'Unknown partner integration endpoint.' },
+            {},
+            integrationCors
+          );
+          return;
+        } catch (err) {
+          if (err instanceof PayloadTooLargeError) {
+            sendJsonForReq(req, res, 413, { error: 'PAYLOAD_TOO_LARGE', message: err.message }, {}, integrationCors);
+            return;
+          }
+          if (err instanceof InvalidJsonBodyError) {
+            sendJsonForReq(req, res, 400, { error: 'INVALID_JSON', message: err.message }, {}, integrationCors);
+            return;
+          }
+          if (err instanceof PartnerIntegrationError) {
+            sendJsonForReq(
+              req,
+              res,
+              err.status,
+              { error: err.code, message: err.message },
+              {},
+              integrationCors
+            );
+            return;
+          }
+          sendJsonForReq(
+            req,
+            res,
+            500,
+            {
+              error: 'INTERNAL_SERVER_ERROR',
+              message: 'Partner integration request failed.',
+              timestamp: new Date().toISOString(),
+            },
+            {},
+            integrationCors
           );
           return;
         }
