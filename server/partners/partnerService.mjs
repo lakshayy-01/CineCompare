@@ -348,7 +348,7 @@ function buildCinemaSnapshot(row) {
   };
 }
 
-function buildShowtimeSnapshot(row) {
+export function buildShowtimeSnapshot(row) {
   if (!row) return null;
   return {
     slotKey: row.slot_key,
@@ -395,7 +395,7 @@ function buildShowtimeSnapshot(row) {
   };
 }
 
-function derivePartnerSlotKey(cinemaKey, payload) {
+export function derivePartnerSlotKey(cinemaKey, payload) {
   const timeToken = toSlug(payload.displayTime);
   const langToken = toSlug(payload.language);
   const fmtToken = toSlug(payload.format);
@@ -1336,7 +1336,36 @@ export function createPartnerService({ pool, authService, auditLog = null } = {}
         const slotKey = submission.target_slot_key;
         const isActive = validated.scheduleStatus === 'scheduled';
 
+        // Serialize concurrent approval/staging for the same partner slot key
         await client.query(
+          `SELECT pg_advisory_xact_lock(hashtext($1))`,
+          [`cinecompare_partner_slot:${String(slotKey).trim().toLowerCase()}`]
+        );
+
+        const existingOwnerRes = await client.query(
+          `SELECT cinema_id, source_type
+             FROM showtimes
+            WHERE slot_key = $1
+              AND provider_name = $2
+              AND data_source = 'provider'
+            LIMIT 1
+            FOR UPDATE`,
+          [slotKey, PARTNER_PROVIDER_NAME]
+        );
+        const existingOwner = existingOwnerRes.rows[0];
+        if (
+          existingOwner &&
+          (existingOwner.cinema_id !== submission.cinema_id ||
+            existingOwner.source_type !== 'partner')
+        ) {
+          throw new PartnerError(
+            'SLOT_OWNERSHIP_CONFLICT',
+            409,
+            'Target showtime slot key is already owned by a different cinema or source.'
+          );
+        }
+
+        const upRes = await client.query(
           `INSERT INTO showtimes (
              slot_key, movie_id, cinema_id, city_id, show_date, starts_at, display_time,
              period, language, format, raw_format, screen_label, seat_tier,
@@ -1379,7 +1408,10 @@ export function createPartnerService({ pool, authService, auditLog = null } = {}
              is_active = EXCLUDED.is_active,
              source_type = 'partner',
              fetched_at = NOW(),
-             last_seen_at = NOW()`,
+             last_seen_at = NOW()
+           WHERE showtimes.cinema_id = EXCLUDED.cinema_id
+             AND showtimes.source_type = 'partner'
+           RETURNING cinema_id`,
           [
             slotKey,
             validated.movieId,
@@ -1409,6 +1441,13 @@ export function createPartnerService({ pool, authService, auditLog = null } = {}
             PARTNER_PROVIDER_NAME,
           ]
         );
+        if (!upRes.rows?.[0]) {
+          throw new PartnerError(
+            'SLOT_OWNERSHIP_CONFLICT',
+            409,
+            'Target showtime slot key could not be updated due to ownership mismatch.'
+          );
+        }
 
         await client.query(
           `INSERT INTO movie_city_availability (movie_id, city_id, data_source, first_show_date, last_show_date)
