@@ -16,6 +16,7 @@
     "test:tmdb-review-api": "node tests/tmdb-review-api-check.mjs",
     "test:auth": "node tests/admin-auth-security-check.mjs",
     "test:partners": "node tests/partner-dashboard-check.mjs",
+    "test:partner-integrations": "node tests/partner-integration-check.mjs",
     "preview:tmdb": "node server/sync/previewTmdb.mjs",
     "sync:tmdb": "node server/sync/syncTmdb.mjs",
     "admin:create-user": "node server/auth/createAdminUser.mjs",

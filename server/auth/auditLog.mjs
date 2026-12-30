@@ -18,6 +18,10 @@ export const ALLOWED_AUDIT_ACTIONS = new Set([
   'partner_submission.updated',
   'partner_submission.approved',
   'partner_submission.rejected',
+  'partner_integration.created',
+  'partner_integration.updated',
+  'partner_integration.validated',
+  'partner_integration.disabled',
 ]);
 
 /**

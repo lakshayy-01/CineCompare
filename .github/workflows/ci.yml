@@ -58,6 +58,9 @@ jobs:
       - name: Run Phase 2 cinema partner dashboard tests (mocked; no network)
         run: npm run test:partners
 
+      - name: Run Phase 8A partner integration tests (mocked; no network)
+        run: npm run test:partner-integrations
+
       - name: Production build (demo mode)
         run: npm run build
 

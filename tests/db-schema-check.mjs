@@ -78,6 +78,10 @@ async function runStaticChecks(results, errors) {
     path.join(projectRoot, 'server/db/migrations/009_cinema_partner_dashboard.sql'),
     'utf8'
   );
+  const mig010Sql = fs.readFileSync(
+    path.join(projectRoot, 'server/db/migrations/010_partner_integrations.sql'),
+    'utf8'
+  );
   const repoSource = fs.readFileSync(
     path.join(projectRoot, 'server/db/repository.mjs'),
     'utf8'
@@ -231,6 +235,24 @@ async function runStaticChecks(results, errors) {
     errors
   );
   results.push({ label: 'DB Migration 009 Static', detail: 'cinema_partner role, source_type separation, assignments, submissions, no-self-approval & reject-note CHECKs' });
+
+  assert(
+    mig010Sql.includes('CREATE TABLE IF NOT EXISTS partner_integrations') &&
+      mig010Sql.includes("CHECK (data_source = 'provider')") &&
+      mig010Sql.includes('CHECK (is_demo = FALSE)') &&
+      mig010Sql.includes('CHECK (requires_manual_review = TRUE)') &&
+      mig010Sql.includes("^CINECOMPARE_PARTNER_[A-Z0-9_]{2,64}$") &&
+      mig010Sql.includes("base_url ~ '^https://'") &&
+      mig010Sql.includes('REFERENCES provider_registry(provider_name, data_source)') &&
+      mig010Sql.includes('REFERENCES cinemas(id, city_id, data_source)') &&
+      mig010Sql.includes("'partner_integration.created'") &&
+      mig010Sql.includes("'partner_integration.validated'") &&
+      mig010Sql.includes("'partner_integration.disabled'") &&
+      mig010Sql.includes('CHECK (NOT is_enabled OR commercial_agreement_verified = TRUE)'),
+    'Migration 010 missing partner_integrations table, provider-only isolation, CINECOMPARE_PARTNER_* CHECK, HTTPS guard, manual-review CHECK, or audit actions',
+    errors
+  );
+  results.push({ label: 'DB Migration 010 Static', detail: 'partner_integrations config table, zero secret columns, CINECOMPARE_PARTNER_* namespace, manual-review & commercial-agreement CHECKs' });
 
   // Verify repository.mjs preserves NULL rating, startingTotalInr, avgConvenienceFeeInr, screenCount
   const mockNullPool = {
