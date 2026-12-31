@@ -114,3 +114,6 @@ jobs:
 
       - name: Run PostgreSQL integration & integrity tests
         run: npm run test:db
+
+      - name: Run Phase 8B.2 live PostgreSQL 16 partner staging tests
+        run: npm run test:partner-staging:pg
