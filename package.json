@@ -18,8 +18,11 @@
     "test:partners": "node tests/partner-dashboard-check.mjs",
     "test:partner-integrations": "node tests/partner-integration-check.mjs",
     "test:partner-connectors": "node tests/partner-connector-check.mjs",
+    "test:partner-staging": "node tests/partner-sync-staging-check.mjs",
+    "test:partner-staging:pg": "node tests/partner-sync-staging-pg-check.mjs",
     "preview:tmdb": "node server/sync/previewTmdb.mjs",
     "sync:tmdb": "node server/sync/syncTmdb.mjs",
+    "sync:partner": "node server/partners/stagingSync.mjs",
     "admin:create-user": "node server/auth/createAdminUser.mjs",
     "db:migrate": "node server/db/migrate.mjs",
     "db:seed:demo": "node server/db/seedDemo.mjs"

@@ -457,7 +457,17 @@ function createInMemoryPartnerDb() {
         };
       }
 
+      if (s.startsWith('SELECT pg_advisory_xact_lock')) {
+        return { rows: [{ pg_advisory_xact_lock: '' }] };
+      }
+
       // showtimes
+      if (s.includes('SELECT cinema_id, source_type FROM showtimes')) {
+        const found = showtimes.get(`${params[0]}|${params[1]}|provider`);
+        return {
+          rows: found ? [{ cinema_id: found.cinema_id, source_type: found.source_type }] : [],
+        };
+      }
       if (s.includes("FROM showtimes s JOIN movies m") && s.includes('WHERE s.slot_key = $1')) {
         const found = [...showtimes.values()].find(
           (st) =>
@@ -517,8 +527,13 @@ function createInMemoryPartnerDb() {
           provider_name: params[25],
           fetched_at: new Date().toISOString(),
         };
-        showtimes.set(`${row.slot_key}|${row.provider_name}|${row.data_source}`, row);
-        return { rows: [] };
+        const key = `${row.slot_key}|${row.provider_name}|${row.data_source}`;
+        const existing = showtimes.get(key);
+        if (existing && (existing.cinema_id !== row.cinema_id || existing.source_type !== 'partner')) {
+          return { rows: [] };
+        }
+        showtimes.set(key, row);
+        return { rows: [{ cinema_id: row.cinema_id }] };
       }
 
       if (s.startsWith('INSERT INTO movie_city_availability')) {
