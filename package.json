@@ -18,6 +18,7 @@
     "test:partners": "node tests/partner-dashboard-check.mjs",
     "test:partner-integrations": "node tests/partner-integration-check.mjs",
     "test:partner-connectors": "node tests/partner-connector-check.mjs",
+    "test:partner-conformance": "node tests/partner-conformance-check.mjs",
     "test:partner-staging": "node tests/partner-sync-staging-check.mjs",
     "test:partner-staging:pg": "node tests/partner-sync-staging-pg-check.mjs",
     "preview:tmdb": "node server/sync/previewTmdb.mjs",

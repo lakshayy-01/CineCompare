@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { createDbPool, describeDbTarget } from '../db/client.mjs';
 import { createAuditLogService } from '../auth/auditLog.mjs';
 import { hasPermission } from '../auth/sessionService.mjs';
@@ -10,6 +11,7 @@ import {
   derivePartnerSlotKey,
   PARTNER_PROVIDER_NAME,
   PARTNER_SOURCE_TYPE,
+  SLOT_KEY_RE,
   validateShowtimeSubmissionPayload,
 } from './partnerService.mjs';
 
@@ -27,7 +29,6 @@ export const MIN_TIMEOUT_MS = 1_000;
 export const MAX_TIMEOUT_MS = 60_000;
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const SLOT_KEY_RE = /^[a-z0-9][a-z0-9_-]{2,179}$/i;
 
 export class PartnerStagingError extends Error {
   constructor(code, status, message) {
@@ -192,6 +193,166 @@ export function validatePayloadBounds(
     );
   }
   return byteLength;
+}
+
+/**
+ * Compares a normalized proposed showtime payload against an approved partner
+ * snapshot using strict null-safe equality (null !== 0). Ignores volatile fields
+ * such as fetchedAt, movieTitle, and auto-generated feeSourceNote boilerplate.
+ */
+export function areShowtimePayloadsEquivalent(proposed, approved) {
+  if (!proposed || !approved) return false;
+  const pp = proposed.pricing ?? {};
+  const ap = approved.pricing ?? {};
+  return (
+    proposed.movieId === approved.movieId &&
+    proposed.showDate === approved.showDate &&
+    proposed.displayTime === approved.displayTime &&
+    proposed.period === approved.period &&
+    proposed.language === approved.language &&
+    proposed.format === approved.format &&
+    (proposed.rawFormat ?? null) === (approved.rawFormat ?? null) &&
+    (proposed.screenLabel ?? null) === (approved.screenLabel ?? null) &&
+    proposed.seatTier === approved.seatTier &&
+    proposed.availability === approved.availability &&
+    (proposed.seatsNote ?? '') === (approved.seatsNote ?? '') &&
+    (proposed.bookingUrl ?? null) === (approved.bookingUrl ?? null) &&
+    proposed.scheduleStatus === approved.scheduleStatus &&
+    (pp.pricingCompleteness ?? 'none') === (ap.pricingCompleteness ?? 'none') &&
+    (pp.currency ?? 'INR') === (ap.currency ?? 'INR') &&
+    (pp.basePricePaise ?? null) === (ap.basePricePaise ?? null) &&
+    (pp.convenienceFeePaise ?? null) === (ap.convenienceFeePaise ?? null) &&
+    (pp.taxPaise ?? null) === (ap.taxPaise ?? null) &&
+    (pp.finalPayablePaise ?? null) === (ap.finalPayablePaise ?? null)
+  );
+}
+
+/**
+ * Resolves a cinema or movie strictly inside `data_source = 'provider'`.
+ *
+ * Resolution rules:
+ * - If an explicit `externalId` is provided, ONLY active `provider_external_ids`
+ *   mappings for `(providerName, 'provider', entityType, externalId)` are used
+ *   (fail-closed: never falls back to internal keys).
+ * - If only `fallbackKey` (`cinemaKey` / `movieKey`) is provided, checks active
+ *   `provider_external_ids` first, then falls back to `cinemas.cinema_key` /
+ *   `movies.movie_key` where `data_source = 'provider'`.
+ * - Uses `LIMIT 2` to reject ambiguous (>1 row) matches explicitly.
+ */
+export async function resolvePartnerEntity(
+  reader,
+  { entityType, providerName, externalId = null, fallbackKey = null }
+) {
+  if (entityType !== 'cinema' && entityType !== 'movie') {
+    throw new PartnerStagingError('INVALID_ENTITY_TYPE', 400, `Unsupported entityType "${entityType}".`);
+  }
+
+  const extId = typeof externalId === 'string' && externalId.trim() ? externalId.trim() : null;
+  const key = typeof fallbackKey === 'string' && fallbackKey.trim() ? fallbackKey.trim() : null;
+
+  const isCinema = entityType === 'cinema';
+  const extJoinSql = isCinema
+    ? `SELECT pe.is_active AS mapping_is_active,
+              c.id, c.city_id, c.cinema_key, c.data_source
+         FROM provider_external_ids pe
+         LEFT JOIN cinemas c
+           ON c.id = pe.internal_id
+          AND c.data_source = 'provider'
+        WHERE pe.provider_name = $1
+          AND pe.data_source = 'provider'
+          AND pe.entity_type = 'cinema'
+          AND pe.external_id = $2
+        LIMIT 2`
+    : `SELECT pe.is_active AS mapping_is_active,
+              m.id, m.movie_key, m.title, m.data_source
+         FROM provider_external_ids pe
+         LEFT JOIN movies m
+           ON m.id = pe.internal_id
+          AND m.data_source = 'provider'
+        WHERE pe.provider_name = $1
+          AND pe.data_source = 'provider'
+          AND pe.entity_type = 'movie'
+          AND pe.external_id = $2
+        LIMIT 2`;
+
+  const lookupByExternalId = async (candidateId) => {
+    const res = await reader.query(extJoinSql, [providerName, candidateId]);
+    if (res.rows.length > 1) {
+      return {
+        row: null,
+        code: 'AMBIGUOUS_EXTERNAL_ID',
+        message: `Multiple provider ${entityType} mappings found for external ID "${candidateId}".`,
+      };
+    }
+    if (res.rows.length === 1) {
+      const r = res.rows[0];
+      if (r.mapping_is_active === false) {
+        return {
+          row: null,
+          code: 'INACTIVE_EXTERNAL_ID',
+          message: `External ${entityType} mapping "${candidateId}" is inactive and cannot be used.`,
+        };
+      }
+      if (!r.id) {
+        return {
+          row: null,
+          code: isCinema ? 'UNRESOLVED_CINEMA' : 'UNRESOLVED_MOVIE',
+          message: `External ${entityType} mapping "${candidateId}" does not resolve to an active provider ${entityType}.`,
+        };
+      }
+      return { row: r, resolvedVia: 'provider_external_ids', code: null, message: null };
+    }
+    return { row: null, code: null, message: null };
+  };
+
+  if (extId) {
+    const extRes = await lookupByExternalId(extId);
+    if (extRes.code || extRes.row) return extRes;
+    return {
+      row: null,
+      code: isCinema ? 'UNRESOLVED_CINEMA' : 'UNRESOLVED_MOVIE',
+      message: `No active provider_external_ids mapping found for ${entityType} external ID "${extId}".`,
+    };
+  }
+
+  if (!key) {
+    return {
+      row: null,
+      code: 'MISSING_ENTITY_KEY',
+      message: `Incoming record must include ${isCinema ? 'externalCinemaId or cinemaKey' : 'externalMovieId or movieKey'}.`,
+    };
+  }
+
+  // Try provider_external_ids first for legacy key fields
+  const extByKey = await lookupByExternalId(key);
+  if (extByKey.code || extByKey.row) return extByKey;
+
+  const fallbackSql = isCinema
+    ? `SELECT id, city_id, cinema_key, data_source
+         FROM cinemas
+        WHERE cinema_key = $1 AND data_source = 'provider'
+        LIMIT 2`
+    : `SELECT id, movie_key, title, data_source
+         FROM movies
+        WHERE movie_key = $1 AND data_source = 'provider'
+        LIMIT 2`;
+
+  const fbRes = await reader.query(fallbackSql, [key]);
+  if (fbRes.rows.length > 1) {
+    return {
+      row: null,
+      code: 'AMBIGUOUS_ENTITY_KEY',
+      message: `Multiple provider ${entityType} rows matched key "${key}".`,
+    };
+  }
+  if (fbRes.rows.length === 1) {
+    return { row: fbRes.rows[0], resolvedVia: 'internal_key', code: null, message: null };
+  }
+  return {
+    row: null,
+    code: isCinema ? 'UNRESOLVED_CINEMA' : 'UNRESOLVED_MOVIE',
+    message: `Provider ${entityType} "${key}" not found.`,
+  };
 }
 
 /**
@@ -585,6 +746,7 @@ export async function stagePartnerSync({
       wouldStage: 0,
       recordsStaged: 0,
       duplicatesSkipped: 0,
+      unchangedSkipped: 0,
       invalidCount: 0,
       unresolvedCount: 0,
       dbErrorCount: 0,
@@ -592,6 +754,90 @@ export async function stagePartnerSync({
     };
   }
 
+  // 3b. Safe integration-level run lock (live mode only):
+  //     Uses a DEDICATED checked-out client for pg_try_advisory_lock so the session lock
+  //     is never acquired/released across different pooled connections. Requires pool.max >= 2
+  //     because a separate txClient is checked out for batch writes while lockClient is held.
+  //     Attaches an 'error' listener to prevent unhandled EventEmitter crashes if PG drops
+  //     the idle socket mid-fetch. On error, unlock throw, or unlocked !== true, the client
+  //     is destroyed (release(true)) so PostgreSQL drops the session lock immediately.
+  const integrationLockKey = `cinecompare_partner_sync:${integration.id}`;
+  const lockOwner = dryRun ? null : `staging-${crypto.randomBytes(6).toString('hex')}`;
+  const leaseSeconds = Math.max(30, Math.ceil(timeoutMs / 1000) + 30);
+  let lockClient = null;
+  let lockHeld = false;
+  let lockClientErrored = false;
+  const onLockClientError = () => {
+    lockClientErrored = true;
+  };
+
+  if (!dryRun) {
+    if (typeof pool.options?.max === 'number' && pool.options.max < 2) {
+      throw new PartnerStagingError(
+        'POOL_TOO_SMALL',
+        500,
+        'PostgreSQL pool.max must be at least 2 for live partner sync staging (dedicated lockClient + txClient).'
+      );
+    }
+
+    lockClient = await pool.connect();
+    if (typeof lockClient.on === 'function') {
+      lockClient.on('error', onLockClientError);
+    }
+
+    let lockAcquired = false;
+    try {
+      const lockRes = await lockClient.query(
+        `SELECT pg_try_advisory_lock(hashtext($1)) AS locked`,
+        [integrationLockKey]
+      );
+      lockAcquired = lockRes.rows[0]?.locked === true;
+    } catch (err) {
+      lockClientErrored = true;
+      if (typeof lockClient.removeListener === 'function') {
+        lockClient.removeListener('error', onLockClientError);
+      }
+      lockClient.release(true);
+      lockClient = null;
+      throw new PartnerStagingError(
+        'SYNC_LOCK_ERROR',
+        500,
+        redact(err?.message ?? 'Failed to acquire integration sync lock.')
+      );
+    }
+
+    if (!lockAcquired) {
+      if (typeof lockClient.removeListener === 'function') {
+        lockClient.removeListener('error', onLockClientError);
+      }
+      lockClient.release(lockClientErrored);
+      lockClient = null;
+      return {
+        mode: 'staging',
+        banner: null,
+        status: 'skipped_locked',
+        code: 'SYNC_ALREADY_RUNNING',
+        message: 'Another live staging sync is already running for this integration.',
+        integrationId: integration.id,
+        providerName: integration.providerName,
+        dataSource: 'provider',
+        isDemo: false,
+        requiresManualReview: true,
+        recordsRead: 0,
+        wouldStage: 0,
+        recordsStaged: 0,
+        duplicatesSkipped: 0,
+        unchangedSkipped: 0,
+        invalidCount: 0,
+        unresolvedCount: 0,
+        dbErrorCount: 0,
+        publishedCount: 0,
+      };
+    }
+    lockHeld = true;
+  }
+
+  try {
   // 4. Fetch bounded pages through Phase 8B.1 hardened adapter with overall execution timeout.
   const adapter = createPartnerSyncAdapter({
     definition,
@@ -666,11 +912,13 @@ export async function stagePartnerSync({
         .query(
           `INSERT INTO sync_runs (
              provider_name, data_source, is_demo, sync_scope, status,
+             lock_owner, lease_expires_at,
              finished_at, records_read, records_upserted, error_count, error_summary
            )
-           VALUES ($1, 'provider', FALSE, 'partner_staging', 'failed', NOW(), $2, 0, 1, $3::jsonb)`,
+           VALUES ($1, 'provider', FALSE, 'partner_staging', 'failed', $2, NULL, NOW(), $3, 0, 1, $4::jsonb)`,
           [
             integration.providerName,
+            lockOwner,
             rawRecords.length,
             JSON.stringify({ code, message: safeMsg, integrationId: integration.id }),
           ]
@@ -697,6 +945,7 @@ export async function stagePartnerSync({
       wouldStage: 0,
       recordsStaged: 0,
       duplicatesSkipped: 0,
+      unchangedSkipped: 0,
       invalidCount: 0,
       unresolvedCount: 0,
       dbErrorCount: 0,
@@ -704,34 +953,14 @@ export async function stagePartnerSync({
     };
   }
 
-  // 5. Read-only lookup helper strictly scoped to data_source='provider'
-  const lookupCinema = async (reader, cinemaKey) => {
-    const res = await reader.query(
-      `SELECT id, city_id, cinema_key, data_source
-         FROM cinemas
-        WHERE cinema_key = $1 AND data_source = 'provider'
-        LIMIT 1`,
-      [cinemaKey]
-    );
-    return res.rows[0] ?? null;
-  };
-  const lookupMovie = async (reader, movieKey) => {
-    const res = await reader.query(
-      `SELECT id, movie_key, title, data_source
-         FROM movies
-        WHERE movie_key = $1 AND data_source = 'provider'
-        LIMIT 1`,
-      [movieKey]
-    );
-    return res.rows[0] ?? null;
-  };
-
+  // 5. Read-only lookup strictly scoped to data_source='provider' (prefers provider_external_ids)
   const invalidRecords = [];
   const unresolvedRecords = [];
   const dbErrors = [];
   const seenBatchKeys = new Set();
   const stagedCandidates = [];
   let duplicatesSkipped = 0;
+  let unchangedSkipped = 0;
 
   // Validate & resolve records (strictly read-only queries)
   const reader = pool && typeof pool.query === 'function' ? pool : null;
@@ -755,27 +984,42 @@ export async function stagePartnerSync({
         maxStringLength,
       });
 
+      const externalCinemaId =
+        typeof raw.externalCinemaId === 'string' && raw.externalCinemaId.trim()
+          ? raw.externalCinemaId.trim()
+          : typeof raw.cinemaExternalId === 'string' && raw.cinemaExternalId.trim()
+            ? raw.cinemaExternalId.trim()
+            : null;
+      const externalMovieId =
+        typeof raw.externalMovieId === 'string' && raw.externalMovieId.trim()
+          ? raw.externalMovieId.trim()
+          : typeof raw.movieExternalId === 'string' && raw.movieExternalId.trim()
+            ? raw.movieExternalId.trim()
+            : null;
       const cinemaKey = typeof raw.cinemaKey === 'string' ? raw.cinemaKey.trim() : '';
       const movieKey = typeof raw.movieKey === 'string' ? raw.movieKey.trim() : '';
-      if (!cinemaKey || !movieKey) {
+
+      if ((!externalCinemaId && !cinemaKey) || (!externalMovieId && !movieKey)) {
         throw new PartnerStagingError(
           'MISSING_ENTITY_KEY',
           400,
-          'Incoming record must include non-empty cinemaKey and movieKey.'
+          'Incoming record must include cinemaKey/externalCinemaId and movieKey/externalMovieId.'
         );
       }
 
       if (!reader) {
         // Pure offline dry-run validation (zero DB access of any kind)
-        const syntheticCinema = { id: '00000000-0000-0000-0000-000000000001', city_id: '00000000-0000-0000-0000-000000000002', cinema_key: cinemaKey };
-        const syntheticMovie = { id: '00000000-0000-0000-0000-000000000003', title: movieKey };
+        const syntheticCinemaKey = cinemaKey || externalCinemaId;
+        const syntheticMovieTitle = movieKey || externalMovieId;
+        const syntheticCinema = { id: '00000000-0000-0000-0000-000000000001', city_id: '00000000-0000-0000-0000-000000000002', cinema_key: syntheticCinemaKey };
+        const syntheticMovie = { id: '00000000-0000-0000-0000-000000000003', title: syntheticMovieTitle };
         const normalized = normalizeStagedShowtimeRecord(raw, {
           cinemaRow: syntheticCinema,
           movieRow: syntheticMovie,
           providerName: integration.providerName,
           limits: { maxRecordBytes, maxPayloadDepth, maxStringLength },
         });
-        const dedupKey = `${cinemaKey}:showtime_upsert:${normalized.targetSlotKey}`;
+        const dedupKey = `${syntheticCinemaKey}:showtime_upsert:${normalized.targetSlotKey.trim().toLowerCase()}`;
         if (seenBatchKeys.has(dedupKey)) {
           duplicatesSkipped += 1;
           continue;
@@ -785,26 +1029,51 @@ export async function stagePartnerSync({
         continue;
       }
 
-      const [cinemaRow, movieRow] = await Promise.all([
-        lookupCinema(reader, cinemaKey),
-        lookupMovie(reader, movieKey),
+      const [cinemaLookup, movieLookup] = await Promise.all([
+        resolvePartnerEntity(reader, {
+          entityType: 'cinema',
+          providerName: integration.providerName,
+          externalId: externalCinemaId,
+          fallbackKey: cinemaKey || null,
+        }),
+        resolvePartnerEntity(reader, {
+          entityType: 'movie',
+          providerName: integration.providerName,
+          externalId: externalMovieId,
+          fallbackKey: movieKey || null,
+        }),
       ]);
-      if (!cinemaRow || !movieRow) {
-        unresolvedRecords.push({
-          index: idx,
-          code: !cinemaRow ? 'UNRESOLVED_CINEMA' : 'UNRESOLVED_MOVIE',
-          message: !cinemaRow
-            ? `Provider cinema "${cinemaKey}" not found.`
-            : `Provider movie "${movieKey}" not found.`,
-        });
+
+      if (!cinemaLookup.row || !movieLookup.row) {
+        const failedLookup = !cinemaLookup.row ? cinemaLookup : movieLookup;
+        if (
+          failedLookup.code === 'AMBIGUOUS_EXTERNAL_ID' ||
+          failedLookup.code === 'AMBIGUOUS_ENTITY_KEY' ||
+          failedLookup.code === 'INACTIVE_EXTERNAL_ID'
+        ) {
+          invalidRecords.push({
+            index: idx,
+            code: failedLookup.code,
+            message: failedLookup.message,
+          });
+        } else {
+          unresolvedRecords.push({
+            index: idx,
+            code: failedLookup.code,
+            message: failedLookup.message,
+          });
+        }
         continue;
       }
+
+      const cinemaRow = cinemaLookup.row;
+      const movieRow = movieLookup.row;
 
       if (integration.cinemaId && cinemaRow.id !== integration.cinemaId) {
         invalidRecords.push({
           index: idx,
           code: 'CINEMA_SCOPE_MISMATCH',
-          message: `Record cinema "${cinemaKey}" does not match integration-bound cinema.`,
+          message: `Record cinema "${cinemaRow.cinema_key}" does not match integration-bound cinema.`,
         });
         continue;
       }
@@ -816,7 +1085,7 @@ export async function stagePartnerSync({
         limits: { maxRecordBytes, maxPayloadDepth, maxStringLength },
       });
 
-      const dedupKey = `${normalized.cinemaId}:showtime_upsert:${normalized.targetSlotKey}`;
+      const dedupKey = `${normalized.cinemaId}:showtime_upsert:${normalized.targetSlotKey.trim().toLowerCase()}`;
       if (seenBatchKeys.has(dedupKey)) {
         duplicatesSkipped += 1;
         continue;
@@ -856,6 +1125,7 @@ export async function stagePartnerSync({
       wouldStage: stagedCandidates.length,
       recordsStaged: 0,
       duplicatesSkipped,
+      unchangedSkipped: 0,
       invalidCount: invalidRecords.length,
       unresolvedCount: unresolvedRecords.length,
       dbErrorCount: 0,
@@ -876,11 +1146,12 @@ export async function stagePartnerSync({
 
   const initRunRes = await pool.query(
     `INSERT INTO sync_runs (
-       provider_name, data_source, is_demo, sync_scope, status
+       provider_name, data_source, is_demo, sync_scope, status,
+       lock_owner, lease_expires_at
      )
-     VALUES ($1, 'provider', FALSE, 'partner_staging', 'running')
+     VALUES ($1, 'provider', FALSE, 'partner_staging', 'running', $2, NOW() + make_interval(secs => $3::double precision))
      RETURNING id`,
-    [integration.providerName]
+    [integration.providerName, lockOwner, leaseSeconds]
   );
   syncRunId = initRunRes.rows[0]?.id ?? null;
 
@@ -959,12 +1230,12 @@ export async function stagePartnerSync({
           continue;
         }
 
-        // Read canonical showtime ownership (read-only) and format snapshot with shared camelCase helper
+        // Read canonical showtime ownership (read-only, case-insensitive) and format snapshot
         const slotOwnerRes = await client.query(
           `SELECT s.*, m.title AS movie_title
              FROM showtimes s
              JOIN movies m ON m.id = s.movie_id AND m.data_source = s.data_source
-            WHERE s.slot_key = $1
+            WHERE lower(s.slot_key) = lower($1)
               AND s.provider_name = $2
               AND s.data_source = 'provider'
               AND s.source_type = 'partner'
@@ -972,17 +1243,28 @@ export async function stagePartnerSync({
           [candidate.targetSlotKey, PARTNER_PROVIDER_NAME]
         );
         const existingSlot = slotOwnerRes.rows[0] ?? null;
-        if (existingSlot && existingSlot.cinema_id !== candidate.cinemaId) {
+        if (
+          existingSlot &&
+          (existingSlot.cinema_id !== candidate.cinemaId ||
+            existingSlot.slot_key !== candidate.targetSlotKey)
+        ) {
           await client.query(`ROLLBACK TO SAVEPOINT ${spName}`);
           await client.query(`RELEASE SAVEPOINT ${spName}`);
           invalidRecords.push({
             index: i,
             code: 'SLOT_OWNERSHIP_CONFLICT',
-            message: `Slot key "${candidate.targetSlotKey}" is already owned by a different cinema.`,
+            message: `Slot key "${candidate.targetSlotKey}" conflicts with an existing canonical slot (different cinema or letter casing).`,
           });
           continue;
         }
         const previousSnapshot = buildShowtimeSnapshot(existingSlot);
+
+        // Skip redundant pending submission when incoming payload matches the approved partner showtime
+        if (previousSnapshot && areShowtimePayloadsEquivalent(candidate.proposedPayload, previousSnapshot)) {
+          await client.query(`RELEASE SAVEPOINT ${spName}`);
+          unchangedSkipped += 1;
+          continue;
+        }
 
         const partnerNote = `Staged from authorized integration "${integration.providerName}" (awaiting admin approval).`.slice(
           0,
@@ -1083,6 +1365,7 @@ export async function stagePartnerSync({
             `UPDATE sync_runs
                 SET status = 'failed',
                     finished_at = NOW(),
+                    lease_expires_at = NULL,
                     records_read = $2,
                     records_upserted = 0,
                     error_count = 1,
@@ -1116,6 +1399,7 @@ export async function stagePartnerSync({
         `UPDATE sync_runs
             SET status = $2,
                 finished_at = NOW(),
+                lease_expires_at = NULL,
                 records_read = $3,
                 records_upserted = $4,
                 error_count = $5,
@@ -1170,6 +1454,7 @@ export async function stagePartnerSync({
     wouldStage: stagedCandidates.length,
     recordsStaged,
     duplicatesSkipped,
+    unchangedSkipped,
     invalidCount: invalidRecords.length,
     unresolvedCount: unresolvedRecords.length,
     dbErrorCount: dbErrors.length,
@@ -1180,6 +1465,33 @@ export async function stagePartnerSync({
     sampleUnresolved: unresolvedRecords.slice(0, 5),
     sampleDbErrors: dbErrors.slice(0, 5),
   };
+  } finally {
+    if (lockClient) {
+      let destroyLockClient = lockClientErrored;
+      if (lockHeld && !lockClientErrored) {
+        try {
+          const unlockRes = await lockClient.query(
+            `SELECT pg_advisory_unlock(hashtext($1)) AS unlocked`,
+            [integrationLockKey]
+          );
+          if (unlockRes.rows[0]?.unlocked !== true) {
+            destroyLockClient = true;
+          }
+        } catch {
+          // Destroy connection so PostgreSQL automatically drops the session advisory lock
+          destroyLockClient = true;
+        }
+      } else if (lockHeld && lockClientErrored) {
+        destroyLockClient = true;
+      }
+      if (typeof lockClient.removeListener === 'function') {
+        lockClient.removeListener('error', onLockClientError);
+      }
+      lockClient.release(destroyLockClient);
+      lockClient = null;
+      lockHeld = false;
+    }
+  }
 }
 
 async function main() {

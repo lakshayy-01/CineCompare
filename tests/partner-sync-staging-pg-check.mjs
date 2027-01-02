@@ -16,6 +16,7 @@
 import crypto from 'node:crypto';
 import { createAuditLogService } from '../server/auth/auditLog.mjs';
 import { createDbPool } from '../server/db/client.mjs';
+import { createCinemaDbRepository } from '../server/db/repository.mjs';
 import { createPartnerConnectorRegistry } from '../server/partners/connectorBase.mjs';
 import { createPartnerIntegrationService } from '../server/partners/integrationService.mjs';
 import { createPartnerService } from '../server/partners/partnerService.mjs';
@@ -99,10 +100,13 @@ async function runLivePgTests() {
 
   let adminId = null;
   let reviewerId = null;
+  const extraAdminUserIds = [];
   let cityId = null;
   let movieId = null;
   let cinemaAId = null;
   let cinemaBId = null;
+  let demoOnlyCityId = null;
+  let demoOnlyCinemaId = null;
   let integrationId = null;
   let triggerCreated = false;
   const triggerFnName = `fn_pg8b2_fail_slot_${runTag}`;
@@ -729,6 +733,366 @@ async function runLivePgTests() {
       );
       results.push('PG Live Audit Failure — real 23514 on admin_audit_logs rolls back only that record and flags AUDIT_LOG_ERROR');
     }
+
+    // ------------------------------------------------------------------
+    // Test 7 (Phase 8B.3): cinema_partner_profiles provenance protection
+    // ------------------------------------------------------------------
+    {
+      const partnerUserId = (
+        await pool.query(
+          `INSERT INTO admin_users (email, display_name, password_hash, role, is_active)
+           VALUES ($1, 'PG8B3 Partner', $2, 'cinema_partner', TRUE)
+           RETURNING id`,
+          [`pg8b3-partner-${runTag}@cinecompare.test`, dummyHash]
+        )
+      ).rows[0].id;
+      extraAdminUserIds.push(partnerUserId);
+      await pool.query(
+        `INSERT INTO cinema_partner_assignments (user_id, cinema_id, city_id, data_source, is_active, assigned_by_user_id)
+         VALUES ($1, $2, $3, 'provider', TRUE, $4)`,
+        [partnerUserId, cinemaAId, cityId, adminId]
+      );
+      const profSub = await partnerService.createSubmission({
+        user: { id: partnerUserId, email: `pg8b3-partner-${runTag}@cinecompare.test`, displayName: 'PG8B3 Partner', role: 'cinema_partner' },
+        cinemaId: cinemaAId,
+        submissionType: 'cinema_profile',
+        payload: {
+          name: 'PG Cinema A Partner Name',
+          area: 'Cyber Hub',
+          address: 'Overlay Address',
+          formats: ['2D', '3D'],
+          screenCount: 5,
+        },
+      });
+      await partnerService.reviewSubmission({
+        submissionId: profSub.id,
+        decision: 'approve',
+        actor: { id: reviewerId, email: `pg8b2-reviewer-${runTag}@cinecompare.test`, displayName: 'PG8B2 Reviewer', role: 'reviewer' },
+      });
+      const rawCin = (
+        await pool.query(`SELECT name, provider_name, source_type FROM cinemas WHERE id = $1`, [cinemaAId])
+      ).rows[0];
+      const overlayRow = (
+        await pool.query(`SELECT name, source_type, provider_name FROM cinema_partner_profiles WHERE cinema_id = $1`, [cinemaAId])
+      ).rows[0];
+      const partnerListed = await partnerService.listAssignedCinemas({
+        user: { id: partnerUserId, email: `pg8b3-partner-${runTag}@cinecompare.test`, displayName: 'PG8B3 Partner', role: 'cinema_partner' },
+      });
+      const repo = createCinemaDbRepository(pool, { dataSource: 'provider' });
+      const repoCinemas = await repo.getCinemasByCity({ cityId: cityKey });
+
+      assert(
+        rawCin?.name === 'PG Cinema A' &&
+          rawCin?.provider_name === TEST_PROVIDER &&
+          rawCin?.source_type === 'external_provider' &&
+          overlayRow?.name === 'PG Cinema A Partner Name' &&
+          overlayRow?.source_type === 'partner' &&
+          partnerListed[0]?.name === 'PG Cinema A Partner Name' &&
+          partnerListed[0]?.providerName === TEST_PROVIDER,
+        `cinema_partner_profiles overlay failed to protect cinemas provenance: ${JSON.stringify({ rawCin, overlayRow, partnerListed })}`,
+        errors
+      );
+      const repoHit = repoCinemas.find((c) => c.id === cinemaAKey || c.name === 'PG Cinema A Partner Name');
+      assert(
+        Boolean(repoHit) && repoHit.name === 'PG Cinema A Partner Name',
+        `Repository getCinemasByCity() did not expose cinema_partner_profiles overlay: ${JSON.stringify(repoCinemas)}`,
+        errors
+      );
+
+      // Cross-cinema pending slot conflict & same-cinema duplicate pending via createSubmission()
+      const portalSlot = `pg8b3-portal-${runTag}`;
+      await partnerService.createSubmission({
+        user: { id: partnerUserId, email: `pg8b3-partner-${runTag}@cinecompare.test`, displayName: 'PG8B3 Partner', role: 'cinema_partner' },
+        cinemaId: cinemaAId,
+        submissionType: 'showtime_upsert',
+        targetSlotKey: portalSlot,
+        payload: {
+          movieId,
+          showDate: '2026-12-31',
+          displayTime: '06:00 PM',
+          language: 'Hindi',
+          format: '2D',
+          seatTier: 'Classic',
+          pricing: { basePricePaise: 25000 },
+        },
+      });
+      await assertRejectsCode(
+        () =>
+          partnerService.createSubmission({
+            user: { id: partnerUserId, email: `pg8b3-partner-${runTag}@cinecompare.test`, displayName: 'PG8B3 Partner', role: 'cinema_partner' },
+            cinemaId: cinemaAId,
+            submissionType: 'showtime_upsert',
+            targetSlotKey: portalSlot,
+            payload: {
+              movieId,
+              showDate: '2026-12-31',
+              displayTime: '06:00 PM',
+              language: 'Hindi',
+              format: '2D',
+              seatTier: 'Classic',
+              pricing: { basePricePaise: 26000 },
+            },
+          }),
+        'PENDING_SUBMISSION_EXISTS',
+        'Duplicate same-cinema pending submission blocked in createSubmission()',
+        errors
+      );
+
+      const partnerBUserId = (
+        await pool.query(
+          `INSERT INTO admin_users (email, display_name, password_hash, role, is_active)
+           VALUES ($1, 'PG8B3 Partner B', $2, 'cinema_partner', TRUE)
+           RETURNING id`,
+          [`pg8b3-partner-b-${runTag}@cinecompare.test`, dummyHash]
+        )
+      ).rows[0].id;
+      extraAdminUserIds.push(partnerBUserId);
+      await pool.query(
+        `INSERT INTO cinema_partner_assignments (user_id, cinema_id, city_id, data_source, is_active, assigned_by_user_id)
+         VALUES ($1, $2, $3, 'provider', TRUE, $4)`,
+        [partnerBUserId, cinemaBId, cityId, adminId]
+      );
+      await assertRejectsCode(
+        () =>
+          partnerService.createSubmission({
+            user: { id: partnerBUserId, email: `pg8b3-partner-b-${runTag}@cinecompare.test`, displayName: 'PG8B3 Partner B', role: 'cinema_partner' },
+            cinemaId: cinemaBId,
+            submissionType: 'showtime_upsert',
+            targetSlotKey: portalSlot,
+            payload: {
+              movieId,
+              showDate: '2026-12-31',
+              displayTime: '06:00 PM',
+              language: 'Hindi',
+              format: '2D',
+              seatTier: 'Classic',
+              pricing: { basePricePaise: 19000 },
+            },
+          }),
+        'SLOT_OWNERSHIP_CONFLICT',
+        'Cross-cinema pending slot conflict blocked in createSubmission()',
+        errors
+      );
+
+      // Clean up temporary partner users after cleaning assignments/submissions in finally
+      await pool.query(`DELETE FROM partner_submissions WHERE cinema_id IN ($1, $2) AND submitted_by_user_id = ANY($3::uuid[])`, [cinemaAId, cinemaBId, [partnerUserId, partnerBUserId]]);
+      await pool.query(`DELETE FROM cinema_partner_profiles WHERE cinema_id IN ($1, $2)`, [cinemaAId, cinemaBId]);
+      await pool.query(`DELETE FROM cinema_partner_assignments WHERE cinema_id IN ($1, $2)`, [cinemaAId, cinemaBId]);
+      await pool.query(`DELETE FROM admin_users WHERE id = ANY($1::uuid[])`, [[partnerUserId, partnerBUserId]]);
+
+      results.push('PG Live 8B.3 Provenance & Portal Locking — overlay protects cinemas provenance; createSubmission() enforces 409 conflicts');
+    }
+
+    // ------------------------------------------------------------------
+    // Test 8 (Phase 8B.3): provider_external_ids resolution, integration lock & unchanged skip
+    // ------------------------------------------------------------------
+    {
+      const extCinId = `PG8B3-CIN-${runTag}`;
+      const extMovId = `PG8B3-MOV-${runTag}`;
+      const inactiveExtCinId = `PG8B3-INACTIVE-${runTag}`;
+      const demoExtCinId = `PG8B3-DEMO-${runTag}`;
+      demoOnlyCityId = (
+        await pool.query(
+          `INSERT INTO cities (city_key, name, state, lat, lng, data_source, is_demo, provider_name)
+           VALUES ($1, 'PG Demo City', 'Haryana', 28.45, 77.02, 'demo', TRUE, 'demo-seed')
+           RETURNING id`,
+          [`pg8b3-demo-city-${runTag}`]
+        )
+      ).rows[0].id;
+      demoOnlyCinemaId = (
+        await pool.query(
+          `INSERT INTO cinemas (
+             cinema_key, city_id, name, area, lat, lng,
+             data_source, source_type, is_demo, provider_name
+           )
+           VALUES ($1, $2, 'PG Demo Cinema', 'MG Road', 28.45, 77.02, 'demo', 'demo', TRUE, 'demo-seed')
+           RETURNING id`,
+          [`pg8b3-demo-cin-${runTag}`, demoOnlyCityId]
+        )
+      ).rows[0].id;
+      await pool.query(
+        `INSERT INTO provider_external_ids (
+           provider_name, data_source, entity_type, internal_id, external_id, match_method, is_active
+         )
+         VALUES
+           ($1, 'provider', 'cinema', $2, $3, 'exact', TRUE),
+           ($1, 'provider', 'movie', $4, $5, 'exact', TRUE),
+           ($1, 'provider', 'cinema', $6, $7, 'exact', FALSE),
+           ($1, 'provider', 'cinema', $8, $9, 'exact', TRUE)`,
+        [TEST_PROVIDER, cinemaAId, extCinId, movieId, extMovId, cinemaBId, inactiveExtCinId, demoOnlyCinemaId, demoExtCinId]
+      );
+
+      const extSlot = `pg8b3-ext-${runTag}`;
+      const extRes = await stagePartnerSync({
+        integrationId,
+        integrationService,
+        connectorRegistry: makeRegistry([
+          {
+            externalCinemaId: extCinId,
+            externalMovieId: extMovId,
+            slotKey: extSlot,
+            showDate: '2026-12-31',
+            displayTime: '08:15 PM',
+            language: 'Hindi',
+            format: '3D',
+            seatTier: 'Prime',
+            pricing: { basePricePaise: 34000 },
+          },
+          {
+            externalCinemaId: `UNMAPPED-${runTag}`,
+            cinemaKey: cinemaAKey, // must NOT fall back when externalCinemaId is explicit
+            externalMovieId: extMovId,
+            slotKey: `pg8b3-ext-unmapped-${runTag}`,
+            showDate: '2026-12-31',
+            displayTime: '09:15 PM',
+            language: 'Hindi',
+            format: '2D',
+            seatTier: 'Classic',
+            pricing: { basePricePaise: 21000 },
+          },
+          {
+            externalCinemaId: inactiveExtCinId, // inactive mapping must fail closed
+            externalMovieId: extMovId,
+            slotKey: `pg8b3-ext-inactive-${runTag}`,
+            showDate: '2026-12-31',
+            displayTime: '09:30 PM',
+            language: 'Hindi',
+            format: '2D',
+            seatTier: 'Classic',
+            pricing: { basePricePaise: 21000 },
+          },
+          {
+            externalCinemaId: demoExtCinId, // demo UUID must NEVER resolve in provider scope
+            externalMovieId: extMovId,
+            slotKey: `pg8b3-ext-demo-${runTag}`,
+            showDate: '2026-12-31',
+            displayTime: '09:45 PM',
+            language: 'Hindi',
+            format: '2D',
+            seatTier: 'Classic',
+            pricing: { basePricePaise: 21000 },
+          },
+        ]),
+        pool,
+        auditLog,
+        actor: { id: adminId },
+        env: testEnv,
+        httpClientOptions,
+      });
+      assert(
+        extRes.status === 'partial' &&
+          extRes.recordsStaged === 1 &&
+          extRes.unresolvedCount === 2 &&
+          extRes.invalidCount === 1 &&
+          extRes.sampleInvalid?.[0]?.code === 'INACTIVE_EXTERNAL_ID',
+        `Live PG provider_external_ids resolution failed (expected 1 staged, 2 unresolved, 1 INACTIVE_EXTERNAL_ID): ${JSON.stringify(extRes)}`,
+        errors
+      );
+
+      // Approve extSlot so we can test unchanged approved showtime detection
+      const extSubId = (
+        await pool.query(
+          `SELECT id FROM partner_submissions WHERE cinema_id = $1 AND target_slot_key = $2 AND status = 'pending'`,
+          [cinemaAId, extSlot]
+        )
+      ).rows[0].id;
+      await partnerService.reviewSubmission({
+        submissionId: extSubId,
+        decision: 'approve',
+        actor: { id: reviewerId, email: `pg8b2-reviewer-${runTag}@cinecompare.test`, displayName: 'PG8B2 Reviewer', role: 'reviewer' },
+      });
+
+      const unchangedRes = await stagePartnerSync({
+        integrationId,
+        integrationService,
+        connectorRegistry: makeRegistry([
+          {
+            externalCinemaId: extCinId,
+            externalMovieId: extMovId,
+            slotKey: extSlot,
+            showDate: '2026-12-31',
+            displayTime: '08:15 PM',
+            language: 'Hindi',
+            format: '3D',
+            seatTier: 'Prime',
+            pricing: { basePricePaise: 34000 },
+          },
+        ]),
+        pool,
+        auditLog,
+        actor: { id: adminId },
+        env: testEnv,
+        httpClientOptions,
+      });
+      const changedPriceRes = await stagePartnerSync({
+        integrationId,
+        integrationService,
+        connectorRegistry: makeRegistry([
+          {
+            externalCinemaId: extCinId,
+            externalMovieId: extMovId,
+            slotKey: extSlot,
+            showDate: '2026-12-31',
+            displayTime: '08:15 PM',
+            language: 'Hindi',
+            format: '3D',
+            seatTier: 'Prime',
+            // null -> 0 fee change MUST be detected as changed (not unchanged!)
+            pricing: { basePricePaise: 34000, convenienceFeePaise: 0, taxPaise: 0 },
+          },
+        ]),
+        pool,
+        auditLog,
+        actor: { id: adminId },
+        env: testEnv,
+        httpClientOptions,
+      });
+      const extRunMeta = (
+        await pool.query(`SELECT lock_owner, lease_expires_at, status FROM sync_runs WHERE id = $1`, [unchangedRes.syncRunId])
+      ).rows[0];
+      assert(
+        unchangedRes.status === 'succeeded' &&
+          unchangedRes.unchangedSkipped === 1 &&
+          unchangedRes.recordsStaged === 0 &&
+          changedPriceRes.status === 'succeeded' &&
+          changedPriceRes.unchangedSkipped === 0 &&
+          changedPriceRes.recordsStaged === 1 &&
+          typeof extRunMeta?.lock_owner === 'string' &&
+          extRunMeta.lock_owner.startsWith('staging-') &&
+          extRunMeta.lease_expires_at === null,
+        `Unchanged/null-vs-0/lock_owner check failed: ${JSON.stringify({ unchangedRes, changedPriceRes, extRunMeta })}`,
+        errors
+      );
+
+      // Integration-level advisory lock returns skipped_locked while another dedicated client holds it
+      const intLockKey = `cinecompare_partner_sync:${integrationId}`;
+      const lockHolder = await pool.connect();
+      try {
+        await lockHolder.query(`SELECT pg_advisory_lock(hashtext($1))`, [intLockKey]);
+        const lockedRes = await stagePartnerSync({
+          integrationId,
+          integrationService,
+          connectorRegistry: makeRegistry([makeShowtime(cinemaAKey, movieKey, `pg8b3-locked-${runTag}`)]),
+          pool,
+          auditLog,
+          actor: { id: adminId },
+          env: testEnv,
+          httpClientOptions,
+        });
+        assert(
+          lockedRes.status === 'skipped_locked' &&
+            lockedRes.code === 'SYNC_ALREADY_RUNNING' &&
+            lockedRes.recordsStaged === 0,
+          `Expected skipped_locked while lock held, got ${JSON.stringify(lockedRes)}`,
+          errors
+        );
+      } finally {
+        await lockHolder.query(`SELECT pg_advisory_unlock(hashtext($1))`, [intLockKey]).catch(() => {});
+        lockHolder.release();
+      }
+
+      results.push('PG Live 8B.3 External IDs, Lock & Diff Skip — provider_external_ids, skipped_locked & unchangedSkipped verified');
+    }
   } finally {
     // Clean up temporary trigger and isolated test rows (admin_audit_logs is append-only)
     if (triggerCreated) {
@@ -737,9 +1101,12 @@ async function runLivePgTests() {
     }
     if (cinemaAId || cinemaBId) {
       const ids = [cinemaAId, cinemaBId].filter(Boolean);
+      await pool.query(`DELETE FROM cinema_partner_profiles WHERE cinema_id = ANY($1::uuid[])`, [ids]).catch(() => {});
+      await pool.query(`DELETE FROM cinema_partner_assignments WHERE cinema_id = ANY($1::uuid[])`, [ids]).catch(() => {});
       await pool.query(`DELETE FROM partner_submissions WHERE cinema_id = ANY($1::uuid[])`, [ids]).catch(() => {});
       await pool.query(`DELETE FROM showtimes WHERE cinema_id = ANY($1::uuid[])`, [ids]).catch(() => {});
     }
+    await pool.query(`DELETE FROM provider_external_ids WHERE provider_name = $1`, [TEST_PROVIDER]).catch(() => {});
     if (movieId && cityId) {
       await pool.query(`DELETE FROM movie_city_availability WHERE movie_id = $1 AND city_id = $2`, [movieId, cityId]).catch(() => {});
     }
@@ -752,16 +1119,22 @@ async function runLivePgTests() {
       const ids = [cinemaAId, cinemaBId].filter(Boolean);
       await pool.query(`DELETE FROM cinemas WHERE id = ANY($1::uuid[])`, [ids]).catch(() => {});
     }
+    if (demoOnlyCinemaId) {
+      await pool.query(`DELETE FROM cinemas WHERE id = $1`, [demoOnlyCinemaId]).catch(() => {});
+    }
     if (movieId) await pool.query(`DELETE FROM movies WHERE id = $1`, [movieId]).catch(() => {});
     if (cityId) await pool.query(`DELETE FROM cities WHERE id = $1`, [cityId]).catch(() => {});
-    if (adminId || reviewerId) {
-      const uIds = [adminId, reviewerId].filter(Boolean);
+    if (demoOnlyCityId) {
+      await pool.query(`DELETE FROM cities WHERE id = $1`, [demoOnlyCityId]).catch(() => {});
+    }
+    if (adminId || reviewerId || extraAdminUserIds.length > 0) {
+      const uIds = [adminId, reviewerId, ...extraAdminUserIds].filter(Boolean);
       await pool.query(`DELETE FROM admin_users WHERE id = ANY($1::uuid[])`, [uIds]).catch(() => {});
     }
     await pool.end();
   }
 
-  console.log('--- CINECOMPARE PHASE 8B.2 LIVE POSTGRESQL 16 STAGING TEST REPORT ---');
+  console.log('--- CINECOMPARE PHASE 8B.3 LIVE POSTGRESQL 16 STAGING TEST REPORT ---');
   for (const label of results) {
     console.log(`PASS  ${label}`);
   }
