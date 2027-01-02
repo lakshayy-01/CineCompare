@@ -15,10 +15,28 @@ import {
 
 export const PARTNER_PROVIDER_NAME = 'cinema-partner';
 export const PARTNER_SOURCE_TYPE = 'partner';
+export const SLOT_KEY_RE = /^[a-z0-9][a-z0-9_-]{2,179}$/i;
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DISPLAY_TIME_12H_RE = /^(0?[1-9]|1[0-2]):([0-5]\d)\s*(AM|PM)$/i;
 const DISPLAY_TIME_24H_RE = /^([01]?\d|2[0-3]):([0-5]\d)$/;
+
+/**
+ * Formats a PostgreSQL DATE value (returned by node-pg as a local-midnight Date
+ * object, or already as a YYYY-MM-DD string) without shifting calendar days across
+ * timezones such as UTC vs Asia/Kolkata (IST).
+ */
+export function formatPgDateOnly(value) {
+  if (value === null || value === undefined) return null;
+  if (value instanceof Date) {
+    if (Number.isNaN(value.getTime())) return null;
+    const y = value.getFullYear();
+    const m = String(value.getMonth() + 1).padStart(2, '0');
+    const d = String(value.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  }
+  return String(value).slice(0, 10);
+}
 
 export class PartnerError extends Error {
   constructor(code, status, message) {
@@ -354,10 +372,7 @@ export function buildShowtimeSnapshot(row) {
     slotKey: row.slot_key,
     movieId: row.movie_id,
     movieTitle: row.movie_title ?? null,
-    showDate:
-      row.show_date instanceof Date
-        ? row.show_date.toISOString().slice(0, 10)
-        : String(row.show_date).slice(0, 10),
+    showDate: formatPgDateOnly(row.show_date),
     startsAt: row.starts_at ? new Date(row.starts_at).toISOString() : null,
     displayTime: row.display_time,
     period: row.period,
@@ -456,7 +471,23 @@ export function createPartnerService({ pool, authService, auditLog = null } = {}
       throw new PartnerError('INVALID_CINEMA_ID', 400, 'cinemaId must be a valid UUID.');
     }
     const res = await runner.query(
-      `SELECT cin.*, c.city_key, c.name AS city_name
+      `SELECT cin.id, cin.cinema_key, cin.city_id, c.city_key, c.name AS city_name,
+              COALESCE(cpp.name, cin.name) AS name,
+              COALESCE(cpp.brand, cin.brand) AS brand,
+              COALESCE(cpp.area, cin.area) AS area,
+              COALESCE(cpp.address, cin.address) AS address,
+              CASE WHEN cpp.cinema_id IS NOT NULL AND array_length(cpp.formats, 1) > 0
+                   THEN cpp.formats ELSE cin.formats END AS formats,
+              CASE WHEN cpp.cinema_id IS NOT NULL AND array_length(cpp.amenities, 1) > 0
+                   THEN cpp.amenities ELSE cin.amenities END AS amenities,
+              COALESCE(cpp.screen_count, cin.screen_count) AS screen_count,
+              COALESCE(NULLIF(cpp.base_fee_note, ''), cin.base_fee_note) AS base_fee_note,
+              COALESCE(cpp.official_booking_url, cin.official_booking_url) AS official_booking_url,
+              COALESCE(cpp.source_type, cin.source_type) AS source_type,
+              cin.provider_name,
+              cin.source_type AS original_source_type,
+              cin.is_active,
+              GREATEST(cin.updated_at, cpp.updated_at) AS updated_at
          FROM cinema_partner_assignments cpa
          JOIN cinemas cin
            ON cin.id = cpa.cinema_id
@@ -465,6 +496,10 @@ export function createPartnerService({ pool, authService, auditLog = null } = {}
          JOIN cities c
            ON c.id = cin.city_id
           AND c.data_source = cin.data_source
+         LEFT JOIN cinema_partner_profiles cpp
+           ON cpp.cinema_id = cin.id
+          AND cpp.city_id = cin.city_id
+          AND cpp.data_source = cin.data_source
         WHERE cpa.user_id = $1
           AND cpa.cinema_id = $2
           AND cpa.is_active = TRUE
@@ -485,9 +520,21 @@ export function createPartnerService({ pool, authService, auditLog = null } = {}
   async function listAssignedCinemas({ user }) {
     const res = await pool.query(
       `SELECT cin.id, cin.cinema_key, cin.city_id, c.city_key, c.name AS city_name,
-              cin.name, cin.brand, cin.area, cin.address, cin.formats, cin.amenities,
-              cin.screen_count, cin.base_fee_note, cin.official_booking_url,
-              cin.source_type, cin.provider_name, cin.is_active, cin.updated_at,
+              COALESCE(cpp.name, cin.name) AS name,
+              COALESCE(cpp.brand, cin.brand) AS brand,
+              COALESCE(cpp.area, cin.area) AS area,
+              COALESCE(cpp.address, cin.address) AS address,
+              CASE WHEN cpp.cinema_id IS NOT NULL AND array_length(cpp.formats, 1) > 0
+                   THEN cpp.formats ELSE cin.formats END AS formats,
+              CASE WHEN cpp.cinema_id IS NOT NULL AND array_length(cpp.amenities, 1) > 0
+                   THEN cpp.amenities ELSE cin.amenities END AS amenities,
+              COALESCE(cpp.screen_count, cin.screen_count) AS screen_count,
+              COALESCE(NULLIF(cpp.base_fee_note, ''), cin.base_fee_note) AS base_fee_note,
+              COALESCE(cpp.official_booking_url, cin.official_booking_url) AS official_booking_url,
+              COALESCE(cpp.source_type, cin.source_type) AS source_type,
+              cin.provider_name,
+              cin.is_active,
+              GREATEST(cin.updated_at, cpp.updated_at) AS updated_at,
               (SELECT COUNT(*)::int FROM partner_submissions ps
                 WHERE ps.cinema_id = cin.id AND ps.status = 'pending') AS pending_submissions_count
          FROM cinema_partner_assignments cpa
@@ -498,6 +545,10 @@ export function createPartnerService({ pool, authService, auditLog = null } = {}
          JOIN cities c
            ON c.id = cin.city_id
           AND c.data_source = cin.data_source
+         LEFT JOIN cinema_partner_profiles cpp
+           ON cpp.cinema_id = cin.id
+          AND cpp.city_id = cin.city_id
+          AND cpp.data_source = cin.data_source
         WHERE cpa.user_id = $1
           AND cpa.is_active = TRUE
           AND cpa.data_source = 'provider'
@@ -586,10 +637,7 @@ export function createPartnerService({ pool, authService, auditLog = null } = {}
         primaryLanguage: m.primary_language,
         languages: m.languages ?? [],
         formats: m.formats ?? [],
-        releaseDate:
-          m.release_date instanceof Date
-            ? m.release_date.toISOString().slice(0, 10)
-            : String(m.release_date).slice(0, 10),
+        releaseDate: formatPgDateOnly(m.release_date),
         releaseStatus: m.release_status,
       })),
       submissions: submissionsRes.rows.map(mapSubmissionRow),
@@ -674,44 +722,110 @@ export function createPartnerService({ pool, authService, auditLog = null } = {}
         }
         validatedPayload.movieTitle = movieRes.rows[0].title;
 
-        effectiveSlotKey =
-          typeof targetSlotKey === 'string' && targetSlotKey.trim()
-            ? targetSlotKey.trim().slice(0, 180)
-            : derivePartnerSlotKey(cinemaRow.cinema_key, validatedPayload);
+        if (targetSlotKey !== null && targetSlotKey !== undefined && String(targetSlotKey).trim() !== '') {
+          const candidate = String(targetSlotKey).trim();
+          if (!SLOT_KEY_RE.test(candidate)) {
+            throw new PartnerError(
+              'INVALID_SLOT_KEY',
+              400,
+              'targetSlotKey must be 3-180 characters using only letters, digits, underscores, or hyphens.'
+            );
+          }
+          effectiveSlotKey = candidate;
+        } else {
+          effectiveSlotKey = derivePartnerSlotKey(cinemaRow.cinema_key, validatedPayload);
+        }
 
+        // Serialize concurrent manual-portal submissions and staging for the same slot key
+        await client.query(
+          `SELECT pg_advisory_xact_lock(hashtext($1))`,
+          [`cinecompare_partner_slot:${effectiveSlotKey.trim().toLowerCase()}`]
+        );
+
+        // Reject cross-cinema and case-variant canonical ownership conflicts
         const existingSlotRes = await client.query(
           `SELECT s.*, m.title AS movie_title
              FROM showtimes s
              JOIN movies m ON m.id = s.movie_id AND m.data_source = s.data_source
-            WHERE s.slot_key = $1
-              AND s.cinema_id = $2
-              AND s.provider_name = $3
+            WHERE lower(s.slot_key) = lower($1)
+              AND s.provider_name = $2
               AND s.data_source = 'provider'
-              AND s.source_type = 'partner'
             LIMIT 1`,
-          [effectiveSlotKey, cinemaRow.id, PARTNER_PROVIDER_NAME]
+          [effectiveSlotKey, PARTNER_PROVIDER_NAME]
         );
-        previousSnapshot = buildShowtimeSnapshot(existingSlotRes.rows[0]);
+        const existingCanonical = existingSlotRes.rows[0] ?? null;
+        if (
+          existingCanonical &&
+          (existingCanonical.cinema_id !== cinemaRow.id ||
+            existingCanonical.source_type !== 'partner' ||
+            existingCanonical.slot_key !== effectiveSlotKey)
+        ) {
+          throw new PartnerError(
+            'SLOT_OWNERSHIP_CONFLICT',
+            409,
+            'Target showtime slot key conflicts with an existing canonical slot (different cinema, source, or letter casing).'
+          );
+        }
+
+        // Reject pending conflicts across ALL cinemas and duplicates for this cinema
+        const pendingSlotRes = await client.query(
+          `SELECT id, cinema_id
+             FROM partner_submissions
+            WHERE submission_type = 'showtime_upsert'
+              AND lower(COALESCE(target_slot_key, '')) = lower($1)
+              AND status = 'pending'
+            LIMIT 1`,
+          [effectiveSlotKey]
+        );
+        const existingPending = pendingSlotRes.rows[0] ?? null;
+        if (existingPending) {
+          if (existingPending.cinema_id !== cinemaRow.id) {
+            throw new PartnerError(
+              'SLOT_OWNERSHIP_CONFLICT',
+              409,
+              'A pending submission for this showtime slot key already exists for another cinema.'
+            );
+          }
+          throw new PartnerError(
+            'PENDING_SUBMISSION_EXISTS',
+            409,
+            'A pending submission for this showtime slot already exists for this cinema.'
+          );
+        }
+
+        previousSnapshot = buildShowtimeSnapshot(existingCanonical);
       }
 
-      const insertRes = await client.query(
-        `INSERT INTO partner_submissions (
-           cinema_id, city_id, data_source, submitted_by_user_id, submission_type,
-           target_slot_key, proposed_payload, previous_snapshot, status, partner_note
-         )
-         VALUES ($1, $2, 'provider', $3, $4, $5, $6::jsonb, $7::jsonb, 'pending', $8)
-         RETURNING *`,
-        [
-          cinemaRow.id,
-          cinemaRow.city_id,
-          user.id,
-          submissionType,
-          effectiveSlotKey,
-          JSON.stringify(validatedPayload),
-          previousSnapshot ? JSON.stringify(previousSnapshot) : null,
-          cleanPartnerNote,
-        ]
-      );
+      let insertRes;
+      try {
+        insertRes = await client.query(
+          `INSERT INTO partner_submissions (
+             cinema_id, city_id, data_source, submitted_by_user_id, submission_type,
+             target_slot_key, proposed_payload, previous_snapshot, status, partner_note
+           )
+           VALUES ($1, $2, 'provider', $3, $4, $5, $6::jsonb, $7::jsonb, 'pending', $8)
+           RETURNING *`,
+          [
+            cinemaRow.id,
+            cinemaRow.city_id,
+            user.id,
+            submissionType,
+            effectiveSlotKey,
+            JSON.stringify(validatedPayload),
+            previousSnapshot ? JSON.stringify(previousSnapshot) : null,
+            cleanPartnerNote,
+          ]
+        );
+      } catch (err) {
+        if (err?.code === '23505') {
+          throw new PartnerError(
+            'PENDING_SUBMISSION_EXISTS',
+            409,
+            'A pending submission for this cinema profile or showtime slot already exists.'
+          );
+        }
+        throw err;
+      }
 
       const created = insertRes.rows[0];
       await recordAudit(
@@ -1147,16 +1261,16 @@ export function createPartnerService({ pool, authService, auditLog = null } = {}
               CASE
                 WHEN ps.submission_type = 'cinema_profile' THEN
                   jsonb_build_object(
-                    'name', cin.name,
-                    'brand', cin.brand,
-                    'area', cin.area,
-                    'address', cin.address,
-                    'formats', cin.formats,
-                    'amenities', cin.amenities,
-                    'screenCount', cin.screen_count,
-                    'baseFeeNote', cin.base_fee_note,
-                    'officialBookingUrl', cin.official_booking_url,
-                    'sourceType', cin.source_type,
+                    'name', COALESCE(cpp.name, cin.name),
+                    'brand', COALESCE(cpp.brand, cin.brand),
+                    'area', COALESCE(cpp.area, cin.area),
+                    'address', COALESCE(cpp.address, cin.address),
+                    'formats', CASE WHEN cpp.cinema_id IS NOT NULL AND array_length(cpp.formats, 1) > 0 THEN cpp.formats ELSE cin.formats END,
+                    'amenities', CASE WHEN cpp.cinema_id IS NOT NULL AND array_length(cpp.amenities, 1) > 0 THEN cpp.amenities ELSE cin.amenities END,
+                    'screenCount', COALESCE(cpp.screen_count, cin.screen_count),
+                    'baseFeeNote', COALESCE(NULLIF(cpp.base_fee_note, ''), cin.base_fee_note),
+                    'officialBookingUrl', COALESCE(cpp.official_booking_url, cin.official_booking_url),
+                    'sourceType', COALESCE(cpp.source_type, cin.source_type),
                     'providerName', cin.provider_name
                   )
                 ELSE (
@@ -1190,7 +1304,7 @@ export function createPartnerService({ pool, authService, auditLog = null } = {}
                   )
                   FROM showtimes s
                   JOIN movies m ON m.id = s.movie_id AND m.data_source = s.data_source
-                  WHERE s.slot_key = ps.target_slot_key
+                  WHERE lower(s.slot_key) = lower(ps.target_slot_key)
                     AND s.cinema_id = ps.cinema_id
                     AND s.provider_name = 'cinema-partner'
                     AND s.data_source = 'provider'
@@ -1199,6 +1313,8 @@ export function createPartnerService({ pool, authService, auditLog = null } = {}
               END AS current_approved
          FROM partner_submissions ps
          JOIN cinemas cin ON cin.id = ps.cinema_id AND cin.data_source = ps.data_source
+         LEFT JOIN cinema_partner_profiles cpp
+           ON cpp.cinema_id = cin.id AND cpp.city_id = cin.city_id AND cpp.data_source = cin.data_source
          JOIN cities c ON c.id = ps.city_id AND c.data_source = ps.data_source
          JOIN admin_users u ON u.id = ps.submitted_by_user_id
          LEFT JOIN admin_users rv ON rv.id = ps.reviewed_by_user_id
@@ -1302,23 +1418,49 @@ export function createPartnerService({ pool, authService, auditLog = null } = {}
       const p = submission.proposed_payload;
       if (submission.submission_type === 'cinema_profile') {
         const validated = validateCinemaProfilePayload(p);
+        // Lock canonical cinema row to verify existence/provider scope without mutating provenance
+        const cinLockRes = await client.query(
+          `SELECT id, city_id, data_source, provider_name, source_type
+             FROM cinemas
+            WHERE id = $1 AND data_source = 'provider'
+            LIMIT 1
+            FOR UPDATE`,
+          [submission.cinema_id]
+        );
+        if (!cinLockRes.rows[0]) {
+          throw new PartnerError('CINEMA_NOT_FOUND', 404, 'Target provider cinema was not found.');
+        }
+        // Upsert strictly into cinema_partner_profiles overlay so cinemas.provider_name
+        // and cinemas.source_type from external providers are NEVER overwritten.
         await client.query(
-          `UPDATE cinemas
-              SET name = $2,
-                  brand = $3,
-                  area = $4,
-                  address = $5,
-                  formats = $6::text[],
-                  amenities = $7::text[],
-                  screen_count = $8,
-                  base_fee_note = $9,
-                  official_booking_url = $10,
-                  source_type = 'partner',
-                  provider_name = $11,
-                  last_synced_at = NOW()
-            WHERE id = $1 AND data_source = 'provider'`,
+          `INSERT INTO cinema_partner_profiles (
+             cinema_id, city_id, data_source, name, brand, area, address,
+             formats, amenities, screen_count, base_fee_note, official_booking_url,
+             source_type, provider_name, approved_by_user_id, approved_at
+           )
+           VALUES (
+             $1, $2, 'provider', $3, $4, $5, $6,
+             $7::text[], $8::text[], $9, $10, $11,
+             'partner', $12, $13, NOW()
+           )
+           ON CONFLICT (cinema_id)
+           DO UPDATE SET
+             name = EXCLUDED.name,
+             brand = EXCLUDED.brand,
+             area = EXCLUDED.area,
+             address = EXCLUDED.address,
+             formats = EXCLUDED.formats,
+             amenities = EXCLUDED.amenities,
+             screen_count = EXCLUDED.screen_count,
+             base_fee_note = EXCLUDED.base_fee_note,
+             official_booking_url = EXCLUDED.official_booking_url,
+             source_type = 'partner',
+             provider_name = EXCLUDED.provider_name,
+             approved_by_user_id = EXCLUDED.approved_by_user_id,
+             approved_at = NOW()`,
           [
             submission.cinema_id,
+            submission.city_id,
             validated.name,
             validated.brand,
             validated.area,
@@ -1329,6 +1471,7 @@ export function createPartnerService({ pool, authService, auditLog = null } = {}
             validated.baseFeeNote,
             validated.officialBookingUrl,
             PARTNER_PROVIDER_NAME,
+            actor.id,
           ]
         );
       } else {
@@ -1343,9 +1486,9 @@ export function createPartnerService({ pool, authService, auditLog = null } = {}
         );
 
         const existingOwnerRes = await client.query(
-          `SELECT cinema_id, source_type
+          `SELECT slot_key, cinema_id, source_type
              FROM showtimes
-            WHERE slot_key = $1
+            WHERE lower(slot_key) = lower($1)
               AND provider_name = $2
               AND data_source = 'provider'
             LIMIT 1
@@ -1356,12 +1499,13 @@ export function createPartnerService({ pool, authService, auditLog = null } = {}
         if (
           existingOwner &&
           (existingOwner.cinema_id !== submission.cinema_id ||
-            existingOwner.source_type !== 'partner')
+            existingOwner.source_type !== 'partner' ||
+            existingOwner.slot_key !== slotKey)
         ) {
           throw new PartnerError(
             'SLOT_OWNERSHIP_CONFLICT',
             409,
-            'Target showtime slot key is already owned by a different cinema or source.'
+            'Target showtime slot key conflicts with an existing canonical slot (different cinema, source, or letter casing).'
           );
         }
 

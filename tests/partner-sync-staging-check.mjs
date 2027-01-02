@@ -23,9 +23,11 @@ import { createPartnerIntegrationService } from '../server/partners/integrationS
 import { PartnerHttpError } from '../server/partners/outboundHttp.mjs';
 import { createPartnerService } from '../server/partners/partnerService.mjs';
 import {
+  areShowtimePayloadsEquivalent,
   DRY_RUN_BANNER,
   normalizeStagedShowtimeRecord,
   parsePartnerSyncArgs,
+  resolvePartnerEntity,
   stagePartnerSync,
   validatePayloadBounds,
 } from '../server/partners/stagingSync.mjs';
@@ -72,6 +74,7 @@ function cloneState(s) {
     partnerIntegrations: structuredClone(s.partnerIntegrations),
     cinemas: structuredClone(s.cinemas),
     movies: structuredClone(s.movies),
+    providerExternalIds: structuredClone(s.providerExternalIds),
     showtimes: structuredClone(s.showtimes),
     partnerSubmissions: structuredClone(s.partnerSubmissions),
     syncRuns: structuredClone(s.syncRuns),
@@ -87,6 +90,7 @@ function createStagingMockDb() {
     partnerIntegrations: [],
     cinemas: [],
     movies: [],
+    providerExternalIds: [],
     showtimes: [],
     partnerSubmissions: [],
     syncRuns: [],
@@ -95,8 +99,14 @@ function createStagingMockDb() {
   let txSnapshot = null;
   const savepoints = new Map();
   const queryLog = [];
+  const releaseCalls = [];
+  const connectedClients = [];
+  let poolOptions = { max: 10 };
   let failInsertOnMatch = null;
   let forceDuplicateOnSlot = null;
+  let busyLockKeys = new Set();
+  const heldLocks = new Set();
+  let unlockMode = 'ok'; // 'ok' | 'false' | 'throw'
 
   const exec = async (sql, params = []) => {
     const text = String(sql).trim();
@@ -143,6 +153,73 @@ function createStagingMockDb() {
     if (/^SELECT pg_advisory_xact_lock\(/i.test(text)) {
       return { rows: [{ pg_advisory_xact_lock: '' }], rowCount: 1 };
     }
+    if (/SELECT pg_try_advisory_lock\(/i.test(text)) {
+      const k = params[0];
+      if (busyLockKeys.has(k) || heldLocks.has(k)) {
+        return { rows: [{ locked: false }], rowCount: 1 };
+      }
+      heldLocks.add(k);
+      return { rows: [{ locked: true }], rowCount: 1 };
+    }
+    if (/SELECT pg_advisory_unlock\(/i.test(text)) {
+      const k = params[0];
+      if (unlockMode === 'throw') {
+        throw new Error(`simulated unlock error ${TEST_SECRET}`);
+      }
+      if (unlockMode === 'false') {
+        return { rows: [{ unlocked: false }], rowCount: 1 };
+      }
+      heldLocks.delete(k);
+      return { rows: [{ unlocked: true }], rowCount: 1 };
+    }
+
+    // provider_external_ids joins (LEFT JOIN + mapping_is_active so inactive/demo mappings fail closed)
+    if (/FROM provider_external_ids pe/i.test(text) && /LEFT JOIN cinemas c/i.test(text)) {
+      const [providerName, externalId] = params;
+      const matches = state.providerExternalIds
+        .filter(
+          (pe) =>
+            pe.provider_name === providerName &&
+            pe.data_source === 'provider' &&
+            pe.entity_type === 'cinema' &&
+            pe.external_id === externalId
+        )
+        .map((pe) => {
+          const cin = state.cinemas.find((c) => c.id === pe.internal_id && c.data_source === 'provider');
+          return {
+            mapping_is_active: pe.is_active !== false,
+            id: cin?.id ?? null,
+            city_id: cin?.city_id ?? null,
+            cinema_key: cin?.cinema_key ?? null,
+            data_source: cin?.data_source ?? null,
+          };
+        })
+        .slice(0, 2);
+      return { rows: matches, rowCount: matches.length };
+    }
+    if (/FROM provider_external_ids pe/i.test(text) && /LEFT JOIN movies m/i.test(text)) {
+      const [providerName, externalId] = params;
+      const matches = state.providerExternalIds
+        .filter(
+          (pe) =>
+            pe.provider_name === providerName &&
+            pe.data_source === 'provider' &&
+            pe.entity_type === 'movie' &&
+            pe.external_id === externalId
+        )
+        .map((pe) => {
+          const mov = state.movies.find((m) => m.id === pe.internal_id && m.data_source === 'provider');
+          return {
+            mapping_is_active: pe.is_active !== false,
+            id: mov?.id ?? null,
+            movie_key: mov?.movie_key ?? null,
+            title: mov?.title ?? null,
+            data_source: mov?.data_source ?? null,
+          };
+        })
+        .slice(0, 2);
+      return { rows: matches, rowCount: matches.length };
+    }
 
     // admin_users
     if (/FROM admin_users/i.test(text) && /WHERE id = \$1/i.test(text)) {
@@ -160,28 +237,29 @@ function createStagingMockDb() {
 
     // cinemas
     if (/FROM cinemas/i.test(text) && /WHERE cinema_key = \$1/i.test(text)) {
-      const row = state.cinemas.find(
-        (c) => c.cinema_key === params[0] && c.data_source === 'provider'
-      );
-      return { rows: row ? [{ ...row }] : [], rowCount: row ? 1 : 0 };
+      const rows = state.cinemas
+        .filter((c) => c.cinema_key === params[0] && c.data_source === 'provider')
+        .slice(0, 2);
+      return { rows: rows.map((r) => ({ ...r })), rowCount: rows.length };
     }
 
     // movies
     if (/FROM movies/i.test(text) && /WHERE movie_key = \$1/i.test(text)) {
-      const row = state.movies.find(
-        (m) => m.movie_key === params[0] && m.data_source === 'provider'
-      );
-      return { rows: row ? [{ ...row }] : [], rowCount: row ? 1 : 0 };
+      const rows = state.movies
+        .filter((m) => m.movie_key === params[0] && m.data_source === 'provider')
+        .slice(0, 2);
+      return { rows: rows.map((r) => ({ ...r })), rowCount: rows.length };
     }
 
-    // showtimes (read-only previous snapshot & cross-cinema slot ownership check)
+    // showtimes (read-only previous snapshot & case-insensitive cross-cinema slot ownership check)
     if (/^SELECT[\s\S]*FROM showtimes/i.test(text)) {
+      const wantKey = String(params[0] ?? '').toLowerCase();
       const row = state.showtimes.find(
         (s) =>
-          s.slot_key === params[0] &&
+          String(s.slot_key ?? '').toLowerCase() === wantKey &&
           s.provider_name === params[1] &&
           s.data_source === 'provider' &&
-          s.source_type === 'partner'
+          (/source_type = 'partner'/i.test(text) ? s.source_type === 'partner' : true)
       );
       return { rows: row ? [{ ...row }] : [], rowCount: row ? 1 : 0 };
     }
@@ -269,10 +347,12 @@ function createStagingMockDb() {
         is_demo: false,
         sync_scope: 'partner_staging',
         status: isFailedDirect ? 'failed' : 'running',
-        records_read: isFailedDirect ? params[1] : 0,
+        lock_owner: params[1] ?? null,
+        lease_expires_at: isFailedDirect ? null : new Date(Date.now() + Number(params[2] ?? 60) * 1000).toISOString(),
+        records_read: isFailedDirect ? params[2] : 0,
         records_upserted: 0,
         error_count: isFailedDirect ? 1 : 0,
-        error_summary: isFailedDirect ? JSON.parse(params[2]) : null,
+        error_summary: isFailedDirect ? JSON.parse(params[3]) : null,
       };
       state.syncRuns.push(row);
       return { rows: [{ id }], rowCount: 1 };
@@ -282,6 +362,7 @@ function createStagingMockDb() {
       if (row) {
         Object.assign(row, {
           status: params[1],
+          lease_expires_at: null,
           records_read: params[2],
           records_upserted: params[3],
           error_count: params[4],
@@ -397,6 +478,20 @@ function createStagingMockDb() {
       return state;
     },
     queryLog,
+    releaseCalls,
+    connectedClients,
+    setPoolMax(max) {
+      poolOptions.max = max;
+    },
+    setBusyLock(lockKey) {
+      busyLockKeys.add(lockKey);
+    },
+    clearBusyLocks() {
+      busyLockKeys.clear();
+    },
+    setUnlockMode(mode) {
+      unlockMode = mode;
+    },
     setFailInsertOnMatch(substr) {
       failInsertOnMatch = substr;
     },
@@ -405,8 +500,45 @@ function createStagingMockDb() {
     },
     pool: {
       query: exec,
+      options: poolOptions,
       async connect() {
-        return { query: exec, release() {} };
+        const clientHeld = new Set();
+        const listeners = new Map();
+        const clientExec = async (sql, params = []) => {
+          const t = String(sql).trim();
+          const res = await exec(sql, params);
+          if (/SELECT pg_try_advisory_lock\(/i.test(t) && res.rows[0]?.locked === true) {
+            clientHeld.add(params[0]);
+          }
+          if (/SELECT pg_advisory_unlock\(/i.test(t) && res.rows[0]?.unlocked === true) {
+            clientHeld.delete(params[0]);
+          }
+          return res;
+        };
+        const clientObj = {
+          query: clientExec,
+          on(evt, fn) {
+            if (!listeners.has(evt)) listeners.set(evt, []);
+            listeners.get(evt).push(fn);
+          },
+          removeListener(evt, fn) {
+            const arr = listeners.get(evt);
+            if (!arr) return;
+            listeners.set(evt, arr.filter((f) => f !== fn));
+          },
+          release(destroy = false) {
+            if (destroy) {
+              for (const k of clientHeld) heldLocks.delete(k);
+              clientHeld.clear();
+            }
+            releaseCalls.push({ destroy: Boolean(destroy) });
+          },
+        };
+        connectedClients.push({ clientObj, emitError: (err) => {
+          const arr = listeners.get('error') ?? [];
+          for (const fn of arr) fn(err);
+        }});
+        return clientObj;
       },
       async end() {},
     },
@@ -1122,6 +1254,549 @@ async function runTests() {
     assert(syncedRun?.status === 'succeeded', 'Committed sync_runs row must stay succeeded', errors);
 
     results.push('Bounded pagination, execution timeout, slot ownership/race locks, post-COMMIT consistency, audit gate & no public endpoint');
+  }
+
+  // 8. Phase 8B.3: provider_external_ids resolution, strict isolation & ambiguity rejection
+  {
+    const { db, auditLog, integrationService, integration, adminId, cinemaId, movieId } = await setupEnv();
+    const demoCin = db.state.cinemas.find((c) => c.data_source === 'demo');
+    const demoMov = db.state.movies.find((m) => m.data_source === 'demo');
+    db.state.providerExternalIds.push(
+      {
+        provider_name: 'synthetic-stage-partner',
+        data_source: 'provider',
+        entity_type: 'cinema',
+        internal_id: cinemaId,
+        external_id: 'EXT-CIN-99',
+        is_active: true,
+      },
+      {
+        provider_name: 'synthetic-stage-partner',
+        data_source: 'provider',
+        entity_type: 'movie',
+        internal_id: movieId,
+        external_id: 'EXT-MOV-99',
+        is_active: true,
+      },
+      // Demo mapping must NEVER be resolved
+      {
+        provider_name: 'synthetic-stage-partner',
+        data_source: 'provider',
+        entity_type: 'cinema',
+        internal_id: demoCin.id,
+        external_id: 'EXT-DEMO-CIN',
+        is_active: true,
+      },
+      // Ambiguous external ID (2 active provider cinema rows)
+      {
+        provider_name: 'synthetic-stage-partner',
+        data_source: 'provider',
+        entity_type: 'cinema',
+        internal_id: cinemaId,
+        external_id: 'EXT-AMBIG-CIN',
+        is_active: true,
+      },
+      {
+        provider_name: 'synthetic-stage-partner',
+        data_source: 'provider',
+        entity_type: 'cinema',
+        internal_id: cinemaId,
+        external_id: 'EXT-AMBIG-CIN',
+        is_active: true,
+      }
+    );
+
+    const ambigRes = await resolvePartnerEntity(db.pool, {
+      entityType: 'cinema',
+      providerName: 'synthetic-stage-partner',
+      externalId: 'EXT-AMBIG-CIN',
+    });
+    assert(ambigRes.code === 'AMBIGUOUS_EXTERNAL_ID', `Expected AMBIGUOUS_EXTERNAL_ID, got ${JSON.stringify(ambigRes)}`, errors);
+
+    // Duplicate internal key must fail with AMBIGUOUS_ENTITY_KEY
+    db.state.movies.push({ id: crypto.randomUUID(), movie_key: 'dup-mov-key', title: 'Dup 1', data_source: 'provider' });
+    db.state.movies.push({ id: crypto.randomUUID(), movie_key: 'dup-mov-key', title: 'Dup 2', data_source: 'provider' });
+    const ambigKeyRes = await resolvePartnerEntity(db.pool, {
+      entityType: 'movie',
+      providerName: 'synthetic-stage-partner',
+      fallbackKey: 'dup-mov-key',
+    });
+    assert(ambigKeyRes.code === 'AMBIGUOUS_ENTITY_KEY', `Expected AMBIGUOUS_ENTITY_KEY, got ${JSON.stringify(ambigKeyRes)}`, errors);
+
+    // Explicit externalCinemaId fails closed (MUST NOT fall back to cinemaKey)
+    const extRegistry = createPartnerConnectorRegistry();
+    extRegistry.register({
+      providerName: 'synthetic-stage-partner',
+      displayName: 'Synthetic Stage Partner',
+      dataSource: 'provider',
+      integrationMode: 'pull_api',
+      requiresManualReview: true,
+      capabilities: { hasShowtimes: true },
+      probe: async () => ({ ok: true }),
+      fetchSnapshot: async () => ({
+        showtimes: [
+          makeShowtime({
+            slotKey: 'ext-resolved-1',
+            cinemaKey: undefined,
+            movieKey: undefined,
+            externalCinemaId: 'EXT-CIN-99',
+            externalMovieId: 'EXT-MOV-99',
+          }),
+          makeShowtime({
+            slotKey: 'ext-unmapped-no-fallback',
+            externalCinemaId: 'UNMAPPED-EXT-ID', // must NOT fall back to cinemaKey!
+            cinemaKey: 'prov-cin-ggm-1',
+          }),
+          makeShowtime({
+            slotKey: 'ext-demo-ignored',
+            cinemaKey: undefined,
+            movieKey: undefined,
+            externalCinemaId: 'EXT-DEMO-CIN',
+            externalMovieId: 'EXT-MOV-99',
+          }),
+          makeShowtime({
+            slotKey: 'ext-ambig-rejected',
+            cinemaKey: undefined,
+            movieKey: undefined,
+            externalCinemaId: 'EXT-AMBIG-CIN',
+            externalMovieId: 'EXT-MOV-99',
+          }),
+        ],
+      }),
+    });
+
+    const extSummary = await stagePartnerSync({
+      integrationId: integration.id,
+      integrationService,
+      connectorRegistry: extRegistry,
+      pool: db.pool,
+      auditLog,
+      actor: { id: adminId },
+      env: { [TEST_ENV_VAR]: TEST_SECRET },
+      httpClientOptions: { dnsLookup: async () => [{ address: PUBLIC_IP, family: 4 }] },
+    });
+    assert(
+      extSummary.status === 'partial' &&
+        extSummary.recordsStaged === 1 &&
+        extSummary.unresolvedCount === 2 &&
+        extSummary.invalidCount === 1 &&
+        extSummary.sampleInvalid?.[0]?.code === 'AMBIGUOUS_EXTERNAL_ID',
+      `provider_external_ids resolution failed: ${JSON.stringify(extSummary)}`,
+      errors
+    );
+    assert(demoMov.data_source === 'demo', 'Demo movie intact', errors);
+
+    results.push('provider_external_ids entity resolution, demo isolation, fail-closed & ambiguity rejection');
+  }
+
+  // 9. Phase 8B.3: integration-level advisory lock, lock_owner/lease_expires_at & release(true) on unlock failure
+  {
+    const { db, auditLog, integrationService, integration, adminId } = await setupEnv();
+    const lockRegistry = createPartnerConnectorRegistry();
+    lockRegistry.register({
+      providerName: 'synthetic-stage-partner',
+      displayName: 'Synthetic Stage Partner',
+      dataSource: 'provider',
+      integrationMode: 'pull_api',
+      requiresManualReview: true,
+      capabilities: { hasShowtimes: true },
+      probe: async () => ({ ok: true }),
+      fetchSnapshot: async () => ({
+        showtimes: [makeShowtime({ slotKey: 'lock-test-slot' })],
+      }),
+    });
+
+    const lockKey = `cinecompare_partner_sync:${integration.id}`;
+    db.setBusyLock(lockKey);
+    const busyRes = await stagePartnerSync({
+      integrationId: integration.id,
+      integrationService,
+      connectorRegistry: lockRegistry,
+      pool: db.pool,
+      auditLog,
+      actor: { id: adminId },
+      env: { [TEST_ENV_VAR]: TEST_SECRET },
+      httpClientOptions: { dnsLookup: async () => [{ address: PUBLIC_IP, family: 4 }] },
+    });
+    assert(
+      busyRes.status === 'skipped_locked' &&
+        busyRes.code === 'SYNC_ALREADY_RUNNING' &&
+        db.state.syncRuns.length === 0 &&
+        db.state.partnerSubmissions.length === 0,
+      `Busy integration lock must skip with zero writes: ${JSON.stringify(busyRes)}`,
+      errors
+    );
+
+    db.clearBusyLocks();
+    db.setUnlockMode('throw');
+    db.releaseCalls.length = 0;
+    const unlockErrRes = await stagePartnerSync({
+      integrationId: integration.id,
+      integrationService,
+      connectorRegistry: lockRegistry,
+      pool: db.pool,
+      auditLog,
+      actor: { id: adminId },
+      env: { [TEST_ENV_VAR]: TEST_SECRET },
+      httpClientOptions: { dnsLookup: async () => [{ address: PUBLIC_IP, family: 4 }] },
+    });
+    const runRow = db.state.syncRuns.find((r) => r.id === unlockErrRes.syncRunId);
+    assert(
+      unlockErrRes.status === 'succeeded' &&
+        typeof runRow?.lock_owner === 'string' &&
+        runRow.lock_owner.startsWith('staging-') &&
+        runRow.lease_expires_at === null &&
+        db.releaseCalls.some((c) => c.destroy === true),
+      `Unlock throw must destroy lockClient via release(true) and clear lease_expires_at: ${JSON.stringify({ unlockErrRes, runRow, releaseCalls: db.releaseCalls })}`,
+      errors
+    );
+
+    db.setUnlockMode('false');
+    db.releaseCalls.length = 0;
+    await stagePartnerSync({
+      integrationId: integration.id,
+      integrationService,
+      connectorRegistry: lockRegistry,
+      pool: db.pool,
+      auditLog,
+      actor: { id: adminId },
+      env: { [TEST_ENV_VAR]: TEST_SECRET },
+      httpClientOptions: { dnsLookup: async () => [{ address: PUBLIC_IP, family: 4 }] },
+    });
+    assert(
+      db.releaseCalls.some((c) => c.destroy === true),
+      'Unlock returning false must destroy lockClient via release(true)',
+      errors
+    );
+
+    results.push('Integration-level advisory lock, skipped_locked, lock_owner/lease & release(true) on unlock failure');
+  }
+
+  // 10. Phase 8B.3: unchanged approved showtime detection (strict null !== 0)
+  {
+    const { db, auditLog, integrationService, integration, adminId, cinemaId, movieId } = await setupEnv();
+    const baseApproved = {
+      slot_key: 'approved-unchanged-1',
+      movie_id: movieId,
+      movie_title: 'Authorized Film',
+      cinema_id: cinemaId,
+      provider_name: 'cinema-partner',
+      data_source: 'provider',
+      source_type: 'partner',
+      show_date: '2026-12-31',
+      display_time: '07:30 PM',
+      period: 'Evening',
+      language: 'Hindi',
+      format: '3D',
+      raw_format: '3D',
+      screen_label: null,
+      seat_tier: 'Prime',
+      pricing_completeness: 'base_only',
+      currency: 'INR',
+      base_price_paise: 32000,
+      convenience_fee_paise: null,
+      tax_paise: null,
+      final_payable_paise: null,
+      fee_source_note: 'Old note',
+      availability: 'unknown',
+      seats_note: '',
+      booking_url: null,
+      schedule_status: 'scheduled',
+      fetched_at: '2026-12-20T00:00:00.000Z',
+    };
+    db.state.showtimes.push(baseApproved);
+
+    // Direct null vs 0 check
+    assert(
+      areShowtimePayloadsEquivalent(
+        {
+          movieId,
+          showDate: '2026-12-31',
+          displayTime: '07:30 PM',
+          period: 'Evening',
+          language: 'Hindi',
+          format: '3D',
+          rawFormat: '3D',
+          screenLabel: null,
+          seatTier: 'Prime',
+          availability: 'unknown',
+          seatsNote: '',
+          bookingUrl: null,
+          scheduleStatus: 'scheduled',
+          pricing: {
+            pricingCompleteness: 'base_only',
+            currency: 'INR',
+            basePricePaise: 32000,
+            convenienceFeePaise: 0,
+            taxPaise: null,
+            finalPayablePaise: null,
+          },
+        },
+        {
+          movieId,
+          showDate: '2026-12-31',
+          displayTime: '07:30 PM',
+          period: 'Evening',
+          language: 'Hindi',
+          format: '3D',
+          rawFormat: '3D',
+          screenLabel: null,
+          seatTier: 'Prime',
+          availability: 'unknown',
+          seatsNote: '',
+          bookingUrl: null,
+          scheduleStatus: 'scheduled',
+          pricing: {
+            pricingCompleteness: 'base_only',
+            currency: 'INR',
+            basePricePaise: 32000,
+            convenienceFeePaise: null,
+            taxPaise: null,
+            finalPayablePaise: null,
+          },
+        }
+      ) === false,
+      'areShowtimePayloadsEquivalent must treat null !== 0 strictly',
+      errors
+    );
+
+    const unchangedReg = createPartnerConnectorRegistry();
+    unchangedReg.register({
+      providerName: 'synthetic-stage-partner',
+      displayName: 'Synthetic Stage Partner',
+      dataSource: 'provider',
+      integrationMode: 'pull_api',
+      requiresManualReview: true,
+      capabilities: { hasShowtimes: true },
+      probe: async () => ({ ok: true }),
+      fetchSnapshot: async () => ({
+        showtimes: [makeShowtime({ slotKey: 'approved-unchanged-1', pricing: { basePricePaise: 32000 } })],
+      }),
+    });
+    const skipRes = await stagePartnerSync({
+      integrationId: integration.id,
+      integrationService,
+      connectorRegistry: unchangedReg,
+      pool: db.pool,
+      auditLog,
+      actor: { id: adminId },
+      env: { [TEST_ENV_VAR]: TEST_SECRET },
+      httpClientOptions: { dnsLookup: async () => [{ address: PUBLIC_IP, family: 4 }] },
+    });
+    assert(
+      skipRes.status === 'succeeded' &&
+        skipRes.unchangedSkipped === 1 &&
+        skipRes.recordsStaged === 0 &&
+        db.state.partnerSubmissions.length === 0,
+      `Unchanged approved showtime must be skipped with status=succeeded: ${JSON.stringify(skipRes)}`,
+      errors
+    );
+
+    // Changing fee from null -> 0 (or changing price) MUST stage a new pending submission
+    const changedReg = createPartnerConnectorRegistry();
+    changedReg.register({
+      providerName: 'synthetic-stage-partner',
+      displayName: 'Synthetic Stage Partner',
+      dataSource: 'provider',
+      integrationMode: 'pull_api',
+      requiresManualReview: true,
+      capabilities: { hasShowtimes: true },
+      probe: async () => ({ ok: true }),
+      fetchSnapshot: async () => ({
+        showtimes: [
+          makeShowtime({
+            slotKey: 'approved-unchanged-1',
+            pricing: { basePricePaise: 32000, convenienceFeePaise: 0, taxPaise: 0 },
+          }),
+        ],
+      }),
+    });
+    const chgRes = await stagePartnerSync({
+      integrationId: integration.id,
+      integrationService,
+      connectorRegistry: changedReg,
+      pool: db.pool,
+      auditLog,
+      actor: { id: adminId },
+      env: { [TEST_ENV_VAR]: TEST_SECRET },
+      httpClientOptions: { dnsLookup: async () => [{ address: PUBLIC_IP, family: 4 }] },
+    });
+    assert(
+      chgRes.status === 'succeeded' &&
+        chgRes.unchangedSkipped === 0 &&
+        chgRes.recordsStaged === 1 &&
+        db.state.partnerSubmissions.length === 1,
+      `null -> 0 fee change must stage a pending submission: ${JSON.stringify(chgRes)}`,
+      errors
+    );
+
+    results.push('Unchanged approved showtime skipped (unchangedSkipped=1) while null vs 0 stages pending update');
+  }
+
+  // 11. Phase 8B.3 remediation: inactive external ID fail-closed, case-insensitive collision, dry-run dedup, POOL_TOO_SMALL & lockClient error
+  {
+    const { db, auditLog, integrationService, integration, adminId, cinemaId, movieId } = await setupEnv();
+
+    // 11a. Inactive provider_external_ids fails closed even when passed as fallbackKey
+    db.state.providerExternalIds.push({
+      provider_name: 'synthetic-stage-partner',
+      data_source: 'provider',
+      entity_type: 'cinema',
+      internal_id: cinemaId,
+      external_id: 'prov-cin-ggm-1',
+      is_active: false,
+    });
+    const inactiveFallback = await resolvePartnerEntity(db.pool, {
+      entityType: 'cinema',
+      providerName: 'synthetic-stage-partner',
+      fallbackKey: 'prov-cin-ggm-1',
+    });
+    assert(
+      inactiveFallback.row === null && inactiveFallback.code === 'INACTIVE_EXTERNAL_ID',
+      `Inactive external ID must fail closed instead of falling back: ${JSON.stringify(inactiveFallback)}`,
+      errors
+    );
+    db.state.providerExternalIds.length = 0;
+
+    // 11b. Dry-run deduplication is case-insensitive
+    const caseReg = createPartnerConnectorRegistry();
+    caseReg.register({
+      providerName: 'synthetic-stage-partner',
+      displayName: 'Synthetic Stage Partner',
+      dataSource: 'provider',
+      integrationMode: 'pull_api',
+      requiresManualReview: true,
+      capabilities: { hasShowtimes: true },
+      probe: async () => ({ ok: true }),
+      fetchSnapshot: async () => ({
+        showtimes: [
+          makeShowtime({ slotKey: 'Case-Slot-1' }),
+          makeShowtime({ slotKey: 'case-slot-1' }),
+        ],
+      }),
+    });
+    const dryCaseRes = await stagePartnerSync({
+      integrationId: integration.id,
+      integrationService,
+      connectorRegistry: caseReg,
+      pool: db.pool,
+      auditLog,
+      env: { [TEST_ENV_VAR]: TEST_SECRET },
+      httpClientOptions: { dnsLookup: async () => [{ address: PUBLIC_IP, family: 4 }] },
+      options: { dryRun: true },
+    });
+    assert(
+      dryCaseRes.wouldStage === 1 && dryCaseRes.duplicatesSkipped === 1,
+      `Dry-run dedup must be case-insensitive: ${JSON.stringify(dryCaseRes)}`,
+      errors
+    );
+
+    // 11c. Live canonical slot casing collision rejected with SLOT_OWNERSHIP_CONFLICT
+    db.state.showtimes.push({
+      slot_key: 'Canonical-Case-Slot',
+      cinema_id: cinemaId,
+      movie_id: movieId,
+      provider_name: 'cinema-partner',
+      data_source: 'provider',
+      source_type: 'partner',
+      show_date: '2026-12-31',
+      display_time: '07:30 PM',
+      period: 'Evening',
+      language: 'Hindi',
+      format: '3D',
+      raw_format: '3D',
+      seat_tier: 'Prime',
+      availability: 'unknown',
+      pricing_completeness: 'base_only',
+      currency: 'INR',
+      base_price_paise: 32000,
+    });
+    const caseClashReg = createPartnerConnectorRegistry();
+    caseClashReg.register({
+      providerName: 'synthetic-stage-partner',
+      displayName: 'Synthetic Stage Partner',
+      dataSource: 'provider',
+      integrationMode: 'pull_api',
+      requiresManualReview: true,
+      capabilities: { hasShowtimes: true },
+      probe: async () => ({ ok: true }),
+      fetchSnapshot: async () => ({
+        showtimes: [makeShowtime({ slotKey: 'canonical-case-slot' })],
+      }),
+    });
+    const caseClashRes = await stagePartnerSync({
+      integrationId: integration.id,
+      integrationService,
+      connectorRegistry: caseClashReg,
+      pool: db.pool,
+      auditLog,
+      actor: { id: adminId },
+      env: { [TEST_ENV_VAR]: TEST_SECRET },
+      httpClientOptions: { dnsLookup: async () => [{ address: PUBLIC_IP, family: 4 }] },
+    });
+    assert(
+      caseClashRes.status === 'failed' &&
+        caseClashRes.recordsStaged === 0 &&
+        caseClashRes.sampleInvalid?.[0]?.code === 'SLOT_OWNERSHIP_CONFLICT',
+      `Case-variant canonical slot must fail with SLOT_OWNERSHIP_CONFLICT: ${JSON.stringify(caseClashRes)}`,
+      errors
+    );
+
+    // 11d. pool.options.max < 2 fails fast with POOL_TOO_SMALL
+    db.setPoolMax(1);
+    await assertRejectsCode(
+      () =>
+        stagePartnerSync({
+          integrationId: integration.id,
+          integrationService,
+          connectorRegistry: caseClashReg,
+          pool: db.pool,
+          auditLog,
+          actor: { id: adminId },
+          env: { [TEST_ENV_VAR]: TEST_SECRET },
+          httpClientOptions: { dnsLookup: async () => [{ address: PUBLIC_IP, family: 4 }] },
+        }),
+      'POOL_TOO_SMALL',
+      'pool.max=1 must fail fast with POOL_TOO_SMALL',
+      errors
+    );
+    db.setPoolMax(10);
+
+    // 11e. Mid-fetch lockClient 'error' event is handled safely & destroys client via release(true)
+    db.connectedClients.length = 0;
+    db.releaseCalls.length = 0;
+    const errEmitReg = createPartnerConnectorRegistry();
+    errEmitReg.register({
+      providerName: 'synthetic-stage-partner',
+      displayName: 'Synthetic Stage Partner',
+      dataSource: 'provider',
+      integrationMode: 'pull_api',
+      requiresManualReview: true,
+      capabilities: { hasShowtimes: true },
+      probe: async () => ({ ok: true }),
+      fetchSnapshot: async () => {
+        // Simulate PG dropping the idle lockClient TCP socket mid-fetch
+        db.connectedClients[0]?.emitError(new Error('Connection terminated unexpectedly'));
+        return { showtimes: [makeShowtime({ slotKey: 'after-lock-drop-slot' })] };
+      },
+    });
+    const dropRes = await stagePartnerSync({
+      integrationId: integration.id,
+      integrationService,
+      connectorRegistry: errEmitReg,
+      pool: db.pool,
+      auditLog,
+      actor: { id: adminId },
+      env: { [TEST_ENV_VAR]: TEST_SECRET },
+      httpClientOptions: { dnsLookup: async () => [{ address: PUBLIC_IP, family: 4 }] },
+    });
+    assert(
+      dropRes.status === 'succeeded' && db.releaseCalls.some((c) => c.destroy === true),
+      `lockClient error event must be handled safely and destroy lockClient via release(true): ${JSON.stringify({ dropRes, releaseCalls: db.releaseCalls })}`,
+      errors
+    );
+
+    results.push('Remediation guards: inactive ID fail-closed, case-insensitive dedup/collision, POOL_TOO_SMALL & lockClient error destroy');
   }
 
   console.log('--- CINECOMPARE PHASE 8B.2 PARTNER SYNC STAGING CHECK REPORT ---');

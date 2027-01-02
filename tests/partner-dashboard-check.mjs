@@ -14,7 +14,9 @@ import { createAuditLogService } from '../server/auth/auditLog.mjs';
 import { createAdminAuthService } from '../server/auth/sessionService.mjs';
 import { createProxyServer } from '../server/cinemaProxySkeleton.mjs';
 import {
+  buildShowtimeSnapshot,
   createPartnerService,
+  formatPgDateOnly,
   PARTNER_PROVIDER_NAME,
   validateCinemaProfilePayload,
   validateShowtimeSubmissionPayload,
@@ -75,10 +77,33 @@ function createInMemoryPartnerDb() {
   const cities = new Map();
   const movies = new Map();
   const cinemas = new Map();
+  const partnerProfiles = new Map(); // cinema_id -> overlay row
   const showtimes = new Map(); // `${slot_key}|${provider_name}|${data_source}`
   const mca = new Map();
   const assignments = new Map(); // `${user_id}|${cinema_id}`
   const submissions = new Map();
+
+  function overlayCinema(cin) {
+    if (!cin) return null;
+    const cpp = partnerProfiles.get(cin.id);
+    if (!cpp) return { ...cin, original_source_type: cin.source_type };
+    return {
+      ...cin,
+      name: cpp.name ?? cin.name,
+      brand: cpp.brand ?? cin.brand,
+      area: cpp.area ?? cin.area,
+      address: cpp.address ?? cin.address,
+      formats: Array.isArray(cpp.formats) && cpp.formats.length > 0 ? cpp.formats : cin.formats,
+      amenities: Array.isArray(cpp.amenities) && cpp.amenities.length > 0 ? cpp.amenities : cin.amenities,
+      screen_count: cpp.screen_count ?? cin.screen_count,
+      base_fee_note: cpp.base_fee_note ? cpp.base_fee_note : cin.base_fee_note,
+      official_booking_url: cpp.official_booking_url ?? cin.official_booking_url,
+      source_type: cpp.source_type ?? cin.source_type,
+      provider_name: cin.provider_name,
+      original_source_type: cin.source_type,
+      updated_at: cpp.updated_at > cin.updated_at ? cpp.updated_at : cin.updated_at,
+    };
+  }
 
   const cityGgnId = '11111111-1111-4111-8111-111111111111';
   const movieProvId = '22222222-2222-4222-8222-222222222222';
@@ -366,6 +391,10 @@ function createInMemoryPartnerDb() {
             .filter((c) => c && c.data_source === 'provider'),
         };
       }
+      if (s.includes('FROM cinemas WHERE id = $1 AND data_source = \'provider\'')) {
+        const c = cinemas.get(params[0]);
+        return { rows: c && c.data_source === 'provider' ? [{ ...c }] : [] };
+      }
       if (s.includes('FROM cinemas WHERE id = $1 LIMIT 1')) {
         const c = cinemas.get(params[0]);
         return { rows: c ? [c] : [] };
@@ -377,23 +406,28 @@ function createInMemoryPartnerDb() {
             .map((c) => ({ ...c, city_key: cities.get(c.city_id)?.city_key, city_name: cities.get(c.city_id)?.name })),
         };
       }
-      if (s.startsWith('UPDATE cinemas SET name = $2')) {
-        const c = cinemas.get(params[0]);
-        if (c && c.data_source === 'provider') {
-          c.name = params[1];
-          c.brand = params[2];
-          c.area = params[3];
-          c.address = params[4];
-          c.formats = params[5];
-          c.amenities = params[6];
-          c.screen_count = params[7];
-          c.base_fee_note = params[8];
-          c.official_booking_url = params[9];
-          c.source_type = 'partner';
-          c.provider_name = params[10];
-          c.updated_at = new Date().toISOString();
-        }
-        return { rows: [] };
+      if (s.startsWith('INSERT INTO cinema_partner_profiles')) {
+        const row = {
+          cinema_id: params[0],
+          city_id: params[1],
+          data_source: 'provider',
+          name: params[2],
+          brand: params[3],
+          area: params[4],
+          address: params[5],
+          formats: params[6],
+          amenities: params[7],
+          screen_count: params[8],
+          base_fee_note: params[9],
+          official_booking_url: params[10],
+          source_type: 'partner',
+          provider_name: params[11],
+          approved_by_user_id: params[12],
+          approved_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+        };
+        partnerProfiles.set(row.cinema_id, row);
+        return { rows: [row] };
       }
 
       // cinema_partner_assignments
@@ -422,7 +456,7 @@ function createInMemoryPartnerDb() {
         const c = cinemas.get(a.cinema_id);
         if (!c || c.data_source !== 'provider') return { rows: [] };
         const city = cities.get(c.city_id);
-        return { rows: [{ ...c, city_key: city?.city_key, city_name: city?.name }] };
+        return { rows: [{ ...overlayCinema(c), city_key: city?.city_key, city_name: city?.name }] };
       }
       if (s.includes('FROM cinema_partner_assignments cpa JOIN cinemas cin') && s.includes('WHERE cpa.user_id = $1')) {
         const rows = [];
@@ -433,7 +467,7 @@ function createInMemoryPartnerDb() {
           const city = cities.get(c.city_id);
           const pending = [...submissions.values()].filter((ps) => ps.cinema_id === c.id && ps.status === 'pending').length;
           rows.push({
-            ...c,
+            ...overlayCinema(c),
             city_key: city?.city_key,
             city_name: city?.name,
             pending_submissions_count: pending,
@@ -462,20 +496,37 @@ function createInMemoryPartnerDb() {
       }
 
       // showtimes
-      if (s.includes('SELECT cinema_id, source_type FROM showtimes')) {
-        const found = showtimes.get(`${params[0]}|${params[1]}|provider`);
-        return {
-          rows: found ? [{ cinema_id: found.cinema_id, source_type: found.source_type }] : [],
-        };
-      }
-      if (s.includes("FROM showtimes s JOIN movies m") && s.includes('WHERE s.slot_key = $1')) {
+      if (s.includes('SELECT slot_key, cinema_id, source_type FROM showtimes')) {
+        const wantKey = String(params[0] ?? '').toLowerCase();
         const found = [...showtimes.values()].find(
           (st) =>
-            st.slot_key === params[0] &&
-            st.cinema_id === params[1] &&
-            st.provider_name === params[2] &&
-            st.data_source === 'provider' &&
-            st.source_type === 'partner'
+            String(st.slot_key ?? '').toLowerCase() === wantKey &&
+            st.provider_name === params[1] &&
+            st.data_source === 'provider'
+        );
+        return {
+          rows: found
+            ? [{ slot_key: found.slot_key, cinema_id: found.cinema_id, source_type: found.source_type }]
+            : [],
+        };
+      }
+      if (s.includes('SELECT id, cinema_id FROM partner_submissions')) {
+        const targetKey = String(params[0] ?? '').toLowerCase();
+        const found = [...submissions.values()].find(
+          (ps) =>
+            ps.submission_type === 'showtime_upsert' &&
+            String(ps.target_slot_key ?? '').toLowerCase() === targetKey &&
+            ps.status === 'pending'
+        );
+        return { rows: found ? [{ id: found.id, cinema_id: found.cinema_id }] : [] };
+      }
+      if (s.includes('FROM showtimes s JOIN movies m') && s.includes('WHERE lower(s.slot_key) = lower($1)')) {
+        const wantKey = String(params[0] ?? '').toLowerCase();
+        const found = [...showtimes.values()].find(
+          (st) =>
+            String(st.slot_key ?? '').toLowerCase() === wantKey &&
+            st.provider_name === params[1] &&
+            st.data_source === 'provider'
         );
         return {
           rows: found ? [{ ...found, movie_title: movies.get(found.movie_id)?.title ?? null }] : [],
@@ -622,10 +673,11 @@ function createInMemoryPartnerDb() {
             .filter((ps) => statusFilter === 'all' || ps.status === statusFilter)
             .map((ps) => {
               const cin = cinemas.get(ps.cinema_id);
+              const mergedCin = overlayCinema(cin);
               const city = cities.get(ps.city_id);
               const currentApproved =
                 ps.submission_type === 'cinema_profile'
-                  ? cin
+                  ? mergedCin
                   : [...showtimes.values()].find(
                       (st) =>
                         st.slot_key === ps.target_slot_key &&
@@ -634,8 +686,8 @@ function createInMemoryPartnerDb() {
                     ) ?? null;
               return {
                 ...ps,
-                cinema_name: cin?.name,
-                cinema_area: cin?.area,
+                cinema_name: mergedCin?.name,
+                cinema_area: mergedCin?.area,
                 city_name: city?.name,
                 submitted_by_email: users.get(ps.submitted_by_user_id)?.email,
                 submitted_by_name: users.get(ps.submitted_by_user_id)?.display_name,
@@ -656,6 +708,7 @@ function createInMemoryPartnerDb() {
     users,
     auditLogs,
     cinemas,
+    partnerProfiles,
     showtimes,
     submissions,
     ids: { cityGgnId, movieProvId, movieDemoId, cinema1Id, cinema2Id, cinemaDemoId },
@@ -747,7 +800,36 @@ async function main() {
     'Custom partner tax must be preserved verbatim (zero demo GST)',
     errors
   );
-  pass('Validation & Pricing Honesty', '3D/3D IMAX/Onyx/ScreenX, unknown default, sold_out, null fees, custom tax & HTTPS URL');
+  // Timezone-safe PostgreSQL DATE formatting (must stay '2026-12-31' in both UTC and Asia/Kolkata)
+  const localMidnightDate = new Date(2026, 11, 31);
+  const formattedDate = formatPgDateOnly(localMidnightDate);
+  const snapFromPgDate = buildShowtimeSnapshot({
+    slot_key: 'tz-check-slot',
+    movie_id: '22222222-2222-4222-8222-222222222222',
+    show_date: localMidnightDate,
+    starts_at: '2026-12-31T14:00:00.000Z',
+    display_time: '07:30 PM',
+    period: 'Evening',
+    language: 'Hindi',
+    format: '3D',
+    seat_tier: 'Prime',
+    availability: 'unknown',
+    schedule_status: 'scheduled',
+    pricing_completeness: 'base_only',
+    currency: 'INR',
+    base_price_paise: 30000,
+    convenience_fee_paise: null,
+    tax_paise: null,
+    final_payable_paise: null,
+  });
+  assert(
+    formattedDate === '2026-12-31' &&
+      snapFromPgDate?.showDate === '2026-12-31' &&
+      formatPgDateOnly('2026-12-31') === '2026-12-31',
+    `PG DATE shifted across timezone (formatted=${formattedDate}, snap=${snapFromPgDate?.showDate})`,
+    errors
+  );
+  pass('Validation & Pricing Honesty', '3D/3D IMAX/Onyx/ScreenX, unknown default, sold_out, null fees, custom tax, TZ-safe DATE & HTTPS URL');
 
   // 3. Full HTTP integration flow with real auth, RBAC, isolation, review & audit
   const db = createInMemoryPartnerDb();
@@ -1061,6 +1143,197 @@ async function main() {
   assert(
     selfReview.statusCode === 403 && selfReview.json.error === 'SELF_APPROVAL_FORBIDDEN',
     `Reviewer self-approval must return 403 SELF_APPROVAL_FORBIDDEN (got ${selfReview.statusCode} ${selfReview.body})`,
+    errors
+  );
+
+  // Approve cinema_profile -> MUST write to cinema_partner_profiles WITHOUT mutating cinemas.provider_name or source_type
+  const subProf2 = await callProxy(proxy, 'POST', `/api/partner/cinemas/${db.ids.cinema2Id}/submissions`, {
+    headers: { Authorization: `Bearer ${partnerBToken}` },
+    body: {
+      submissionType: 'cinema_profile',
+      payload: {
+        name: 'Pilot Cinema Two Partner Overlay',
+        area: 'DLF CyberHub',
+        address: 'Tower B, CyberHub, Gurugram',
+        formats: ['2D', '3D', 'IMAX'],
+        screenCount: 7,
+        officialBookingUrl: 'https://pilottwo.example/book',
+      },
+    },
+  });
+  const approveProf2 = await callProxy(
+    proxy,
+    'POST',
+    `/api/admin/partners/submissions/${subProf2.json.submission.id}/decision`,
+    {
+      headers: { Authorization: `Bearer ${reviewerToken}` },
+      body: { decision: 'approve', reviewNote: 'Verified partner profile overlay' },
+    }
+  );
+  const rawCin2 = db.cinemas.get(db.ids.cinema2Id);
+  const overlayCin2 = db.partnerProfiles.get(db.ids.cinema2Id);
+  assert(
+    subProf2.statusCode === 201 &&
+      approveProf2.statusCode === 200 &&
+      rawCin2.name === 'Pilot Cinema Two' &&
+      rawCin2.provider_name === 'ext-feed' &&
+      rawCin2.source_type === 'external_provider' &&
+      overlayCin2?.name === 'Pilot Cinema Two Partner Overlay' &&
+      overlayCin2?.source_type === 'partner',
+    `Profile approval must write cinema_partner_profiles overlay without mutating cinemas provenance: ${JSON.stringify({ rawCin2, overlayCin2 })}`,
+    errors
+  );
+
+  // Subsequent external provider update on cinemas must NOT erase partner overlay returned to partner
+  rawCin2.name = 'External Sync Renamed Cinema Two';
+  const listBAfterExt = await callProxy(proxy, 'GET', '/api/partner/cinemas', {
+    headers: { Authorization: `Bearer ${partnerBToken}` },
+  });
+  assert(
+    listBAfterExt.statusCode === 200 &&
+      listBAfterExt.json.items[0]?.name === 'Pilot Cinema Two Partner Overlay' &&
+      listBAfterExt.json.items[0]?.providerName === 'ext-feed',
+    `Partner overlay must survive external provider cinemas update while preserving providerName: ${JSON.stringify(listBAfterExt.json)}`,
+    errors
+  );
+
+  // createSubmission() rejects cross-cinema canonical & pending slot conflicts (409) and same-cinema duplicate pending (409)
+  const partnerASlotKey = publishedPartnerSlot.slot_key;
+  const crossCanonical = await callProxy(proxy, 'POST', `/api/partner/cinemas/${db.ids.cinema2Id}/submissions`, {
+    headers: { Authorization: `Bearer ${partnerBToken}` },
+    body: {
+      submissionType: 'showtime_upsert',
+      targetSlotKey: partnerASlotKey,
+      payload: {
+        movieId: db.ids.movieProvId,
+        showDate: '2026-12-29',
+        displayTime: '07:30 PM',
+        language: 'Hindi',
+        format: '2D',
+        seatTier: 'Classic',
+        pricing: { basePricePaise: 15000 },
+      },
+    },
+  });
+  assert(
+    crossCanonical.statusCode === 409 && crossCanonical.json.error === 'SLOT_OWNERSHIP_CONFLICT',
+    `Cross-cinema canonical slot submit must return 409 SLOT_OWNERSHIP_CONFLICT (got ${crossCanonical.statusCode} ${crossCanonical.body})`,
+    errors
+  );
+
+  // Case-variant canonical slot collision must also return 409 SLOT_OWNERSHIP_CONFLICT
+  const crossCanonicalCase = await callProxy(proxy, 'POST', `/api/partner/cinemas/${db.ids.cinema2Id}/submissions`, {
+    headers: { Authorization: `Bearer ${partnerBToken}` },
+    body: {
+      submissionType: 'showtime_upsert',
+      targetSlotKey: partnerASlotKey.toUpperCase(),
+      payload: {
+        movieId: db.ids.movieProvId,
+        showDate: '2026-12-29',
+        displayTime: '07:30 PM',
+        language: 'Hindi',
+        format: '2D',
+        seatTier: 'Classic',
+        pricing: { basePricePaise: 15000 },
+      },
+    },
+  });
+  assert(
+    crossCanonicalCase.statusCode === 409 && crossCanonicalCase.json.error === 'SLOT_OWNERSHIP_CONFLICT',
+    `Case-variant canonical slot submit must return 409 SLOT_OWNERSHIP_CONFLICT (got ${crossCanonicalCase.statusCode} ${crossCanonicalCase.body})`,
+    errors
+  );
+
+  // Invalid targetSlotKey format must return 400 INVALID_SLOT_KEY
+  const invalidSlotKeyRes = await callProxy(proxy, 'POST', `/api/partner/cinemas/${db.ids.cinema2Id}/submissions`, {
+    headers: { Authorization: `Bearer ${partnerBToken}` },
+    body: {
+      submissionType: 'showtime_upsert',
+      targetSlotKey: 'bad slot/key!',
+      payload: {
+        movieId: db.ids.movieProvId,
+        showDate: '2026-12-29',
+        displayTime: '07:30 PM',
+        language: 'Hindi',
+        format: '2D',
+        seatTier: 'Classic',
+        pricing: { basePricePaise: 15000 },
+      },
+    },
+  });
+  assert(
+    invalidSlotKeyRes.statusCode === 400 && invalidSlotKeyRes.json.error === 'INVALID_SLOT_KEY',
+    `Invalid targetSlotKey must return 400 INVALID_SLOT_KEY (got ${invalidSlotKeyRes.statusCode} ${invalidSlotKeyRes.body})`,
+    errors
+  );
+
+  const pendingBSlot = await callProxy(proxy, 'POST', `/api/partner/cinemas/${db.ids.cinema2Id}/submissions`, {
+    headers: { Authorization: `Bearer ${partnerBToken}` },
+    body: {
+      submissionType: 'showtime_upsert',
+      targetSlotKey: 'ggn-pilot-shared-pending-1',
+      payload: {
+        movieId: db.ids.movieProvId,
+        showDate: '2026-12-30',
+        displayTime: '05:00 PM',
+        language: 'Hindi',
+        format: '2D',
+        seatTier: 'Classic',
+        pricing: { basePricePaise: 22000 },
+      },
+    },
+  });
+  const dupSameCinema = await callProxy(proxy, 'POST', `/api/partner/cinemas/${db.ids.cinema2Id}/submissions`, {
+    headers: { Authorization: `Bearer ${partnerBToken}` },
+    body: {
+      submissionType: 'showtime_upsert',
+      targetSlotKey: 'ggn-pilot-shared-pending-1',
+      payload: {
+        movieId: db.ids.movieProvId,
+        showDate: '2026-12-30',
+        displayTime: '05:00 PM',
+        language: 'Hindi',
+        format: '2D',
+        seatTier: 'Classic',
+        pricing: { basePricePaise: 23000 },
+      },
+    },
+  });
+  // Reactivate Partner A? Actually Partner A is already deactivated; call partnerService.createSubmission directly with Partner B vs Cinema 1? Easier: create a temporary Partner C assigned to Cinema 1.
+  const createC = await callProxy(proxy, 'POST', '/api/admin/partners/users', {
+    headers: { Authorization: `Bearer ${adminToken}` },
+    body: {
+      email: 'partner-c@cinema.test',
+      displayName: 'Partner C Staff',
+      password: 'PartnerC-Password-123!',
+      cinemaIds: [db.ids.cinema1Id],
+    },
+  });
+  const partnerCToken = (await login('partner-c@cinema.test', 'PartnerC-Password-123!')).json.token;
+  const crossPending = await callProxy(proxy, 'POST', `/api/partner/cinemas/${db.ids.cinema1Id}/submissions`, {
+    headers: { Authorization: `Bearer ${partnerCToken}` },
+    body: {
+      submissionType: 'showtime_upsert',
+      targetSlotKey: 'ggn-pilot-shared-pending-1',
+      payload: {
+        movieId: db.ids.movieProvId,
+        showDate: '2026-12-30',
+        displayTime: '05:00 PM',
+        language: 'Hindi',
+        format: '2D',
+        seatTier: 'Classic',
+        pricing: { basePricePaise: 18000 },
+      },
+    },
+  });
+  assert(
+    createC.statusCode === 201 &&
+      pendingBSlot.statusCode === 201 &&
+      dupSameCinema.statusCode === 409 &&
+      dupSameCinema.json.error === 'PENDING_SUBMISSION_EXISTS' &&
+      crossPending.statusCode === 409 &&
+      crossPending.json.error === 'SLOT_OWNERSHIP_CONFLICT',
+    `Expected duplicate pending (409) & cross-cinema pending conflict (409), got dup=${dupSameCinema.statusCode}/${dupSameCinema.body}, cross=${crossPending.statusCode}/${crossPending.body}`,
     errors
   );
 
