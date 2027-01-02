@@ -874,11 +874,13 @@ async function runLivePgTests() {
         errors
       );
 
-      // Clean up temporary partner users after cleaning assignments/submissions in finally
+      // Clean up temporary partner domain records in FK order.
+      // Test admin_users referenced by append-only admin_audit_logs are intentionally
+      // preserved (handled in finally) because ON DELETE SET NULL triggers an UPDATE
+      // blocked by trg_admin_audit_logs_immutable.
       await pool.query(`DELETE FROM partner_submissions WHERE cinema_id IN ($1, $2) AND submitted_by_user_id = ANY($3::uuid[])`, [cinemaAId, cinemaBId, [partnerUserId, partnerBUserId]]);
       await pool.query(`DELETE FROM cinema_partner_profiles WHERE cinema_id IN ($1, $2)`, [cinemaAId, cinemaBId]);
       await pool.query(`DELETE FROM cinema_partner_assignments WHERE cinema_id IN ($1, $2)`, [cinemaAId, cinemaBId]);
-      await pool.query(`DELETE FROM admin_users WHERE id = ANY($1::uuid[])`, [[partnerUserId, partnerBUserId]]);
 
       results.push('PG Live 8B.3 Provenance & Portal Locking — overlay protects cinemas provenance; createSubmission() enforces 409 conflicts');
     }
@@ -1128,8 +1130,21 @@ async function runLivePgTests() {
       await pool.query(`DELETE FROM cities WHERE id = $1`, [demoOnlyCityId]).catch(() => {});
     }
     if (adminId || reviewerId || extraAdminUserIds.length > 0) {
+      // Preserve test admin_users referenced by append-only admin_audit_logs rows:
+      // admin_audit_logs.actor_user_id uses ON DELETE SET NULL, which triggers an UPDATE
+      // intentionally blocked by trg_admin_audit_logs_immutable. CI runs against an
+      // ephemeral PostgreSQL database, so leaving referenced test users preserves immutability.
       const uIds = [adminId, reviewerId, ...extraAdminUserIds].filter(Boolean);
-      await pool.query(`DELETE FROM admin_users WHERE id = ANY($1::uuid[])`, [uIds]).catch(() => {});
+      await pool
+        .query(
+          `DELETE FROM admin_users u
+            WHERE u.id = ANY($1::uuid[])
+              AND NOT EXISTS (
+                SELECT 1 FROM admin_audit_logs a WHERE a.actor_user_id = u.id
+              )`,
+          [uIds]
+        )
+        .catch(() => {});
     }
     await pool.end();
   }
